@@ -1,0 +1,5 @@
+# LeakSanitizer suppressions for headless system audio libraries on Linux CI
+leak:libasound
+leak:libjack
+leak:libpulse
+leak:libpipewire

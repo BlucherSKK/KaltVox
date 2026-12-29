@@ -1,0 +1,42 @@
+# Build artifacts
+/target/
+target/
+**/*.rs.bk
+*.pdb
+/ui/dist/
+/dist/
+/aur-staging/
+*.pkg.tar.zst
+*.pkg.tar.xz
+*.tar.gz
+*.zip
+
+# Design project
+*.figcraft
+/KaltVox.figcraft
+
+# Local example config and databases
+/example/
+*.db
+*.db-wal
+*.db-shm
+
+# QA and fuzzing outputs
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+/mutants.out/
+/mutants.out.old/
+/qa-report/
+*.profraw
+*.profdata
+lcov.info
+
+# OS and editor metadata
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/

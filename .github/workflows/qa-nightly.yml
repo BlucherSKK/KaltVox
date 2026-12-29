@@ -1,0 +1,246 @@
+name: Nightly QA
+
+on:
+  workflow_dispatch:
+    inputs:
+      fuzz_seconds_per_target:
+        description: 'Seconds to run each libFuzzer target'
+        required: false
+        type: string
+        default: '600'
+      mutants_timeout:
+        description: 'Per-mutant timeout in seconds'
+        required: false
+        type: string
+        default: '120'
+      mutants_jobs:
+        description: 'Parallel jobs for cargo-mutants'
+        required: false
+        type: string
+        default: '2'
+
+permissions:
+  contents: read
+
+jobs:
+  llvm-cov:
+    name: Coverage (llvm-cov)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: llvm-tools-preview
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Run coverage
+        run: |
+          set -euo pipefail
+          mkdir -p qa-out/llvm-cov
+          cargo llvm-cov --lib --summary-only --text > qa-out/llvm-cov/coverage.txt 2>&1 || true
+          cargo llvm-cov report --json --summary-only --output-path qa-out/llvm-cov/coverage-summary.json || true
+          cargo llvm-cov report --json --output-path qa-out/llvm-cov/coverage.json || true
+          cargo llvm-cov report --lcov --output-path qa-out/llvm-cov/lcov.info || true
+          cat qa-out/llvm-cov/coverage.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qa-llvm-cov
+          path: qa-out/llvm-cov
+
+  cargo-fuzz:
+    name: Fuzzing (cargo-fuzz)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config clang
+      - uses: dtolnay/rust-toolchain@nightly
+      - name: Install cargo-fuzz
+        run: cargo +nightly install cargo-fuzz --locked
+      - name: Run fuzz targets
+        env:
+          FUZZ_SECS: ${{ inputs.fuzz_seconds_per_target }}
+        run: |
+          set -uo pipefail
+          mkdir -p qa-out/cargo-fuzz
+          SUMMARY="[]"
+          for target in fuzz_config fuzz_m3u fuzz_spectrum; do
+            echo "::group::Fuzz target ${target} (${FUZZ_SECS}s)"
+            LOG="qa-out/cargo-fuzz/${target}.log"
+            cargo +nightly fuzz run "${target}" -- \
+              -max_total_time="${FUZZ_SECS}" \
+              -print_final_stats=1 \
+              > "${LOG}" 2>&1
+            RC=$?
+            echo "::endgroup::"
+            tail -n 25 "${LOG}" || true
+            SUMMARY=$(python3 -c '
+          import json, sys
+          items = json.loads(sys.argv[1])
+          items.append({"target": sys.argv[2], "seconds": int(sys.argv[3]), "exit_code": int(sys.argv[4])})
+          print(json.dumps(items))
+          ' "${SUMMARY}" "${target}" "${FUZZ_SECS}" "${RC}")
+          done
+          printf '%s\n' "${SUMMARY}" > qa-out/cargo-fuzz/fuzz-summary.json
+          if [ -d fuzz/artifacts ]; then
+            cp -r fuzz/artifacts qa-out/cargo-fuzz/artifacts
+          fi
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qa-cargo-fuzz
+          path: qa-out/cargo-fuzz
+
+  asan-lsan:
+    name: ASan / LSan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config clang llvm
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Run unit tests under AddressSanitizer & LeakSanitizer
+        run: |
+          set -uo pipefail
+          mkdir -p qa-out/asan-lsan
+          CC=clang \
+          CXX=clang++ \
+          CFLAGS="-fsanitize=address -fno-omit-frame-pointer" \
+          RUSTFLAGS="-Z sanitizer=address" \
+          ASAN_OPTIONS="detect_leaks=1:halt_on_error=0:abort_on_error=0" \
+          LSAN_OPTIONS="suppressions=${GITHUB_WORKSPACE}/scripts/lsan.supp" \
+          cargo +nightly test --lib -Z build-std --target x86_64-unknown-linux-gnu -- --test-threads=1 \
+            > qa-out/asan-lsan/asan-lsan.log 2>&1
+          RC=$?
+          echo "${RC}" > qa-out/asan-lsan/asan-lsan.exit
+          tail -n 60 qa-out/asan-lsan/asan-lsan.log || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qa-asan-lsan
+          path: qa-out/asan-lsan
+
+  cargo-mutants:
+    name: Mutation Testing (cargo-mutants)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@cargo-mutants
+      - name: Run cargo-mutants
+        env:
+          MUT_TIMEOUT: ${{ inputs.mutants_timeout }}
+          MUT_JOBS: ${{ inputs.mutants_jobs }}
+        run: |
+          set -uo pipefail
+          mkdir -p qa-out/cargo-mutants
+          cargo mutants \
+            --output qa-out/cargo-mutants \
+            --timeout "${MUT_TIMEOUT}" \
+            --jobs "${MUT_JOBS}" \
+            -- --lib \
+            > qa-out/cargo-mutants/mutants.log 2>&1
+          RC=$?
+          echo "${RC}" > qa-out/cargo-mutants/mutants.exit
+          tail -n 60 qa-out/cargo-mutants/mutants.log || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qa-cargo-mutants
+          path: qa-out/cargo-mutants
+
+  miri:
+    name: Miri (UB check)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: miri, rust-src
+      - name: Run pure-Rust tests under Miri
+        run: |
+          set -uo pipefail
+          mkdir -p qa-out/miri
+          cargo +nightly miri test --lib -- \
+            config::tests \
+            audio::tests \
+            library::tests::m3u_roundtrip \
+            library::tests::new_playlist \
+            library::tests::delete_playlist \
+            ui::tests::ascii_donut \
+            ui::tests::scan_layout \
+            ui::tests::resample_and_blur_cover \
+            > qa-out/miri/miri.log 2>&1
+          RC=$?
+          echo "${RC}" > qa-out/miri/miri.exit
+          tail -n 60 qa-out/miri/miri.log || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qa-miri
+          path: qa-out/miri
+
+  report:
+    name: Build unified HTML QA report
+    needs: [llvm-cov, cargo-fuzz, asan-lsan, cargo-mutants, miri]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Download QA job artifacts
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          path: qa-in
+          pattern: qa-*
+      - name: Normalize artifact directory layout
+        run: |
+          set -euo pipefail
+          mkdir -p qa-normalized
+          for name in llvm-cov cargo-fuzz asan-lsan cargo-mutants miri; do
+            if [ -d "qa-in/qa-${name}" ]; then
+              cp -r "qa-in/qa-${name}" "qa-normalized/${name}"
+            fi
+          done
+      - name: Generate single-file HTML report
+        run: |
+          set -euo pipefail
+          python3 scripts/generate_qa_report.py \
+            --input-dir qa-normalized \
+            --output qa-report.html \
+            --summary-md qa-summary.md \
+            --repo "${{ github.repository }}" \
+            --sha "${{ github.sha }}" \
+            --run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}"
+          cat qa-summary.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload single HTML report
+        uses: actions/upload-artifact@v4
+        with:
+          name: kaltvox-qa-report
+          path: qa-report.html
+          if-no-files-found: error

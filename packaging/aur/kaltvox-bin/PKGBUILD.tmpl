@@ -1,0 +1,23 @@
+# Maintainer: __MAINTAINER__ <__EMAIL__>
+pkgname=kaltvox-bin
+pkgver=__PKGVER__
+pkgrel=1
+pkgdesc='Fast local desktop music player built with Rust and egui (prebuilt binary)'
+arch=('x86_64' 'aarch64')
+url='https://github.com/BlucherSKK/KaltVox'
+license=('GPL-3.0-or-later')
+depends=('alsa-lib' 'gcc-libs' 'glibc')
+optdepends=('xdg-desktop-portal: native folder chooser dialog')
+provides=('kaltvox')
+conflicts=('kaltvox')
+source_x86_64=("https://github.com/BlucherSKK/KaltVox/releases/download/v${pkgver}/kaltvox-v${pkgver}-linux-x86_64-gnu.tar.gz")
+source_aarch64=("https://github.com/BlucherSKK/KaltVox/releases/download/v${pkgver}/kaltvox-v${pkgver}-linux-aarch64-gnu.tar.gz")
+sha256sums_x86_64=('__SHA256_X86_64__')
+sha256sums_aarch64=('__SHA256_AARCH64__')
+
+package() {
+    local dir="kaltvox-v${pkgver}-linux-${CARCH}-gnu"
+    install -Dm755 "${srcdir}/${dir}/kaltvox" "${pkgdir}/usr/bin/kaltvox"
+    install -Dm644 "${srcdir}/${dir}/LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+    install -Dm644 "${srcdir}/${dir}/README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

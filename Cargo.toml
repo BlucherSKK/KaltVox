@@ -1,0 +1,40 @@
+[package]
+name = "kaltvox"
+version = "0.0.1"
+edition = "2021"
+authors = ["BlucherSKK <rus.bondarenko2007@gmail.com>"]
+description = "Local music player"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/BlucherSKK/KaltVox"
+homepage = "https://github.com/BlucherSKK/KaltVox"
+
+[features]
+testui = []
+test_donat_scan = []
+test_donat_read_cache = []
+
+[dependencies]
+eframe = "0.38.1"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "bmp", "tiff", "webp"] }
+lofty = "0.26"
+rfd = "0.18"
+rodio = { version = "0.23", features = ["symphonia-all"] }
+roxmltree = "0.20"
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[profile.dev.package.image]
+opt-level = 3
+[profile.dev.package.zune-jpeg]
+opt-level = 3
+[profile.dev.package.zune-core]
+opt-level = 3
+[profile.dev.package.png]
+opt-level = 3
+[profile.dev.package.tiff]
+opt-level = 3
+[profile.dev.package.gif]
+opt-level = 3
+[profile.dev.package.flate2]
+opt-level = 3
+[profile.dev.package.image-webp]
+opt-level = 3

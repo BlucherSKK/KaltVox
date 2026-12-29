@@ -1,0 +1,343 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      skip_aur:
+        description: 'Skip publishing to AUR'
+        required: false
+        type: boolean
+        default: false
+      prerelease:
+        description: 'Mark GitHub release as prerelease'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  prepare:
+    name: Parse version & tag
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.ver.outputs.version }}
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Read version from RELESE.md and push tag
+        id: ver
+        run: |
+          set -euo pipefail
+          if [ ! -f RELESE.md ]; then
+            echo "::error::RELESE.md not found"
+            exit 1
+          fi
+          RAW_VER=$(grep -m1 -oE 'v?[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?' RELESE.md || true)
+          if [ -z "$RAW_VER" ]; then
+            echo "::error::Could not parse semantic version from RELESE.md"
+            exit 1
+          fi
+          VERSION="${RAW_VER#v}"
+          TAG="v${VERSION}"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git ls-remote --exit-code --tags origin "refs/tags/${TAG}" >/dev/null 2>&1; then
+            echo "Tag ${TAG} already exists on origin; reusing it."
+          else
+            git tag -a "${TAG}" -m "KaltVox ${TAG}"
+            git push origin "refs/tags/${TAG}"
+          fi
+
+  build:
+    name: Build ${{ matrix.name }}
+    needs: prepare
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64-gnu
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            kind: linux-gnu
+            ext: tar.gz
+          - name: linux-aarch64-gnu
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            kind: linux-gnu
+            ext: tar.gz
+          - name: linux-x86_64-musl
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            kind: linux-musl
+            ext: tar.gz
+          - name: linux-aarch64-musl
+            os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            kind: linux-musl
+            ext: tar.gz
+          - name: windows-x86_64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+            kind: windows
+            ext: zip
+          - name: windows-aarch64
+            os: windows-11-arm
+            target: aarch64-pc-windows-msvc
+            kind: windows
+            ext: zip
+          - name: macos-arm64
+            os: macos-15
+            target: aarch64-apple-darwin
+            kind: macos
+            ext: tar.gz
+          - name: macos-x86_64
+            os: macos-15
+            target: x86_64-apple-darwin
+            kind: macos
+            ext: tar.gz
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Install Linux system dependencies (gnu)
+        if: matrix.kind == 'linux-gnu'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+
+      - name: Install Rust toolchain
+        if: matrix.kind != 'linux-musl'
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Build binary (Linux GNU / macOS)
+        if: matrix.kind == 'linux-gnu' || matrix.kind == 'macos'
+        env:
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PKG_NAME: kaltvox-${{ needs.prepare.outputs.tag }}-${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          cargo build --release --locked --target "${{ matrix.target }}"
+          mkdir -p "dist/${PKG_NAME}"
+          cp "target/${{ matrix.target }}/release/kaltvox" "dist/${PKG_NAME}/kaltvox"
+          cp LICENSE README.md "dist/${PKG_NAME}/"
+          tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+          (cd dist && sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256")
+
+      - name: Build binary (Linux musl in Alpine container)
+        if: matrix.kind == 'linux-musl'
+        env:
+          PKG_NAME: kaltvox-${{ needs.prepare.outputs.tag }}-${{ matrix.name }}
+        run: |
+          set -euo pipefail
+          HOST_UID="$(id -u)"
+          HOST_GID="$(id -g)"
+          docker run --rm \
+            -e TARGET="${{ matrix.target }}" \
+            -e PKG_NAME="${PKG_NAME}" \
+            -e HOST_UID="${HOST_UID}" \
+            -e HOST_GID="${HOST_GID}" \
+            -v "${{ github.workspace }}:/work" \
+            -w /work \
+            rust:alpine \
+            sh -eu -c '
+              apk add --no-cache build-base pkgconf alsa-lib-dev
+              RUSTFLAGS="-C target-feature=-crt-static" cargo build --release --locked --target "$TARGET"
+              mkdir -p "dist/${PKG_NAME}"
+              cp "target/${TARGET}/release/kaltvox" "dist/${PKG_NAME}/kaltvox"
+              cp LICENSE README.md "dist/${PKG_NAME}/"
+              tar -C dist -czf "dist/${PKG_NAME}.tar.gz" "${PKG_NAME}"
+              (cd dist && sha256sum "${PKG_NAME}.tar.gz" > "${PKG_NAME}.tar.gz.sha256")
+              chown -R "${HOST_UID}:${HOST_GID}" dist
+            '
+
+      - name: Build binary (Windows)
+        if: matrix.kind == 'windows'
+        shell: pwsh
+        env:
+          PKG_NAME: kaltvox-${{ needs.prepare.outputs.tag }}-${{ matrix.name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          cargo build --release --locked --target "${{ matrix.target }}"
+          $dir = "dist/$env:PKG_NAME"
+          New-Item -ItemType Directory -Force -Path $dir | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/kaltvox.exe" "$dir/kaltvox.exe"
+          Copy-Item "LICENSE" "$dir/LICENSE"
+          Copy-Item "README.md" "$dir/README.md"
+          $zip = "dist/$env:PKG_NAME.zip"
+          Compress-Archive -Path $dir -DestinationPath $zip -Force
+          $hash = (Get-FileHash -Path $zip -Algorithm SHA256).Hash.ToLower()
+          "$hash  $env:PKG_NAME.zip" | Out-File -FilePath "$zip.sha256" -Encoding ascii -NoNewline
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kaltvox-${{ matrix.name }}
+          path: |
+            dist/kaltvox-${{ needs.prepare.outputs.tag }}-${{ matrix.name }}.${{ matrix.ext }}
+            dist/kaltvox-${{ needs.prepare.outputs.tag }}-${{ matrix.name }}.${{ matrix.ext }}.sha256
+          if-no-files-found: error
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [prepare, build]
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          pattern: kaltvox-*
+          merge-multiple: true
+
+      - name: Build SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd release-assets
+          cat *.sha256 | sed 's/$/\n/' | awk 'NF' | sort -k2 > SHA256SUMS.txt
+          ls -la
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          PRERELEASE: ${{ inputs.prerelease }}
+        run: |
+          set -euo pipefail
+          FLAGS=()
+          if [ "$PRERELEASE" = "true" ]; then
+            FLAGS+=(--prerelease)
+          fi
+          ASSETS=(release-assets/*.tar.gz release-assets/*.zip release-assets/SHA256SUMS.txt)
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "KaltVox ${TAG}" --notes-file RELESE.md "${FLAGS[@]}"
+            gh release upload "$TAG" "${ASSETS[@]}" --clobber
+          else
+            gh release create "$TAG" "${ASSETS[@]}" --title "KaltVox ${TAG}" --notes-file RELESE.md "${FLAGS[@]}"
+          fi
+
+  publish-aur:
+    name: Publish AUR (kaltvox & kaltvox-bin)
+    needs: [prepare, github-release]
+    if: ${{ !inputs.skip_aur }}
+    runs-on: ubuntu-24.04
+    env:
+      VERSION: ${{ needs.prepare.outputs.version }}
+      TAG: ${{ needs.prepare.outputs.tag }}
+      AUR_SSH_PRIVATE_KEY: ${{ secrets.AUR_SSH_PRIVATE_KEY }}
+      AUR_USERNAME: ${{ secrets.AUR_USERNAME }}
+      AUR_EMAIL: ${{ secrets.AUR_EMAIL }}
+    steps:
+      - name: Checkout tag
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.tag }}
+
+      - name: Validate AUR secrets
+        run: |
+          set -euo pipefail
+          if [ -z "${AUR_SSH_PRIVATE_KEY}" ]; then
+            echo "::error::Missing repository secret AUR_SSH_PRIVATE_KEY"
+            exit 1
+          fi
+          if [ -z "${AUR_USERNAME}" ] || [ -z "${AUR_EMAIL}" ]; then
+            echo "::error::Missing repository secrets AUR_USERNAME or AUR_EMAIL"
+            exit 1
+          fi
+
+      - name: Configure SSH for AUR
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "${AUR_SSH_PRIVATE_KEY}" > ~/.ssh/aur_ed25519
+          chmod 600 ~/.ssh/aur_ed25519
+          ssh-keyscan -t rsa,ecdsa,ed25519 aur.archlinux.org >> ~/.ssh/known_hosts 2>/dev/null
+          cat > ~/.ssh/config <<'EOF'
+          Host aur.archlinux.org
+            HostName aur.archlinux.org
+            User aur
+            IdentityFile ~/.ssh/aur_ed25519
+            IdentitiesOnly yes
+          EOF
+          chmod 600 ~/.ssh/config
+
+      - name: Compute SHA-256 checksums for released assets
+        id: sums
+        run: |
+          set -euo pipefail
+          mkdir -p aur-dl
+          BASE="https://github.com/${{ github.repository }}/releases/download/${TAG}"
+          curl -fSL -o "aur-dl/bin-x86_64.tar.gz" "${BASE}/kaltvox-${TAG}-linux-x86_64-gnu.tar.gz"
+          curl -fSL -o "aur-dl/bin-aarch64.tar.gz" "${BASE}/kaltvox-${TAG}-linux-aarch64-gnu.tar.gz"
+          curl -fSL -o "aur-dl/src.tar.gz" "https://github.com/${{ github.repository }}/archive/refs/tags/${TAG}.tar.gz"
+          echo "x86_64=$(sha256sum aur-dl/bin-x86_64.tar.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "aarch64=$(sha256sum aur-dl/bin-aarch64.tar.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+          echo "src=$(sha256sum aur-dl/src.tar.gz | awk '{print $1}')" >> "$GITHUB_OUTPUT"
+
+      - name: Generate PKGBUILD & .SRCINFO and push to AUR
+        env:
+          SHA_X86_64: ${{ steps.sums.outputs.x86_64 }}
+          SHA_AARCH64: ${{ steps.sums.outputs.aarch64 }}
+          SHA_SRC: ${{ steps.sums.outputs.src }}
+        run: |
+          set -euo pipefail
+          git config --global user.name "${AUR_USERNAME}"
+          git config --global user.email "${AUR_EMAIL}"
+
+          render_and_push() {
+            local pkg="$1"
+            local tmpl="packaging/aur/${pkg}/PKGBUILD.tmpl"
+            local dir="aur-staging/${pkg}"
+            mkdir -p aur-staging
+            git clone "ssh://aur@aur.archlinux.org/${pkg}.git" "${dir}"
+            sed \
+              -e "s|__MAINTAINER__|${AUR_USERNAME}|g" \
+              -e "s|__EMAIL__|${AUR_EMAIL}|g" \
+              -e "s|__PKGVER__|${VERSION}|g" \
+              -e "s|__SHA256_X86_64__|${SHA_X86_64}|g" \
+              -e "s|__SHA256_AARCH64__|${SHA_AARCH64}|g" \
+              -e "s|__SHA256_SRC__|${SHA_SRC}|g" \
+              "${tmpl}" > "${dir}/PKGBUILD"
+
+            docker run --rm \
+              -v "${PWD}/${dir}:/pkg" \
+              archlinux:base-devel \
+              sh -eu -c '
+                useradd -m builder
+                chown -R builder:builder /pkg
+                su - builder -c "cd /pkg && makepkg --printsrcinfo > .SRCINFO"
+              '
+            sudo chown -R "$(id -u):$(id -g)" "${dir}"
+
+            cd "${dir}"
+            git add PKGBUILD .SRCINFO
+            if git diff --cached --quiet; then
+              echo "${pkg} already up to date at ${VERSION}."
+            else
+              git commit -m "Release ${VERSION}"
+              git push origin HEAD:master
+            fi
+            cd "${GITHUB_WORKSPACE}"
+          }
+
+          render_and_push "kaltvox-bin"
+          render_and_push "kaltvox"
