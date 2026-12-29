@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=KaltVox
+Comment=Local desktop music player
+Exec=kaltvox
+Icon=kaltvox
+Terminal=false
+Categories=AudioVideo;Audio;Player;
+StartupWMClass=kaltvox

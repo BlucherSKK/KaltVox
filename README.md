@@ -1,5 +1,9 @@
 **English** | [Deutsch](README.de.md) | [Русский](README.ru.md)
 
+<p align="center">
+  <img src="KaltVox-main-logo.jpeg" alt="KaltVox Music Player" width="320" />
+</p>
+
 # KaltVox
 
 **KaltVox** is a fast, local, industrial-styled desktop music player written in Rust with `eframe`/`egui`, `rodio`, `lofty`, and SQLite.
@@ -12,6 +16,7 @@
 - **Cover art pipeline**: Supports embedded tags and folder cover files (`JPEG`, `PNG`, `GIF`, `BMP`, `TIFF`, `WebP`), square Now Playing view, Catmull-Rom downsampling, and configurable thumbnail size and blur (default blur: **`0.5 px`**).
 - **XML-driven layout & theming**: Customize panel anchors, sizes, borders, colors, and session defaults via XML.
 - **Settings overlay**: Centered half-window settings dialog with transactional `Save` / `Cancel`, `Delete DB`, and smooth scrolling.
+- **App icon & Linux system tray**: Embedded vector icon (`assets/kaltvox.svg`) used for the application window, desktop entry (`assets/kaltvox.desktop`), and Linux `StatusNotifierItem` tray with Show / Play-Pause / Previous / Next / Quit actions.
 
 ## Supported Platforms & Installation
 

@@ -19,16 +19,20 @@
 //! KaltVox window. Layout and colors come from the XML config.
 
 use eframe::egui;
-use kaltvox::{config, ui};
+use kaltvox::{config, icon, ui};
 
 fn main() -> eframe::Result {
     let config = config::Config::load();
-    let viewport = egui::ViewportBuilder::default()
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_app_id("kaltvox")
         .with_title("KaltVox")
         .with_inner_size([config.window_width, config.window_height])
         .with_min_inner_size([960.0, 640.0])
         .with_decorations(false)
         .with_resizable(true);
+    if let Some(app_icon) = icon::window_icon() {
+        viewport = viewport.with_icon(app_icon);
+    }
     eframe::run_native(
         "KaltVox",
         eframe::NativeOptions {

@@ -136,6 +136,8 @@ pub struct KaltVoxApp {
     chosen_playlist_id: Option<usize>,
     context_menu: Option<OpenContextMenu>,
     modal: Option<ModalDialog>,
+    _tray: Option<crate::tray::TrayHandle>,
+    tray_rx: std::sync::mpsc::Receiver<crate::tray::TrayCommand>,
 }
 
 impl KaltVoxApp {
@@ -156,6 +158,7 @@ impl KaltVoxApp {
         if !donut_test_mode() {
             player.bootstrap();
         }
+        let (tray, tray_rx) = crate::tray::spawn(cc.egui_ctx.clone());
         let cover_generation = player.cover_generation();
         Self {
             player,
@@ -187,6 +190,8 @@ impl KaltVoxApp {
             chosen_playlist_id: None,
             context_menu: None,
             modal: None,
+            _tray: tray,
+            tray_rx,
         }
     }
 
@@ -311,7 +316,29 @@ impl KaltVoxApp {
 
 impl eframe::App for KaltVoxApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        let changed = self.player.poll();
+        let mut tray_changed = false;
+        while let Ok(cmd) = self.tray_rx.try_recv() {
+            tray_changed = true;
+            match cmd {
+                crate::tray::TrayCommand::ShowOrFocus => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                crate::tray::TrayCommand::PlayPause => self.player.toggle_play(),
+                crate::tray::TrayCommand::Prev => self.player.prev_track(),
+                crate::tray::TrayCommand::Next => self.player.next_track(),
+                crate::tray::TrayCommand::Quit => {
+                    if !self.close_saved {
+                        self.store_window(ctx);
+                        self.player.save();
+                        self.close_saved = true;
+                    }
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+        let changed = self.player.poll() || tray_changed;
         let viz_active = self.update_visualizer();
         self.sync_cover(ctx);
         self.theme(ctx);

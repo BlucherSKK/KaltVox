@@ -6,7 +6,7 @@ pkgdesc='Fast local desktop music player built with Rust and egui'
 arch=('x86_64' 'aarch64')
 url='https://github.com/BlucherSKK/KaltVox'
 license=('GPL-3.0-or-later')
-depends=('alsa-lib' 'gcc-libs' 'glibc')
+depends=('alsa-lib' 'gcc-libs' 'glibc' 'hicolor-icon-theme')
 makedepends=('cargo' 'pkgconf')
 optdepends=('xdg-desktop-portal: native folder chooser dialog')
 provides=('kaltvox')
@@ -30,6 +30,8 @@ build() {
 package() {
     cd "KaltVox-${pkgver}"
     install -Dm755 "target/release/kaltvox" "${pkgdir}/usr/bin/kaltvox"
+    install -Dm644 "assets/kaltvox.svg" "${pkgdir}/usr/share/icons/hicolor/scalable/apps/kaltvox.svg"
+    install -Dm644 "assets/kaltvox.desktop" "${pkgdir}/usr/share/applications/kaltvox.desktop"
     install -Dm644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
     install -Dm644 "README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
 }

@@ -20,7 +20,9 @@
 
 pub mod audio;
 pub mod config;
+pub mod icon;
 pub mod library;
 pub mod player;
 pub mod store;
+pub mod tray;
 pub mod ui;
