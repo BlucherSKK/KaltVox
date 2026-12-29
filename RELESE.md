@@ -28,6 +28,7 @@ Checksums for every archive are provided in `SHA256SUMS.txt`.
 
 - Pre-built binary package: `kaltvox-bin`
 - Build from source package: `kaltvox`
+- Optional Neo UI style: `kaltvox-style-neo` (installs `~/.config/kaltvox/ui.js`; `kaltvox-style-neo --restore` brings back the default UI)
 
 ## License
 

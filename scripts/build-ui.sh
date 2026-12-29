@@ -20,11 +20,38 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-if [ "${1:-}" = "--check" ]; then
-    tsc -p ui/tsconfig.json --noEmit
+check=0
+neo=0
+for arg in "$@"; do
+    case "${arg}" in
+        --check)
+            check=1
+            ;;
+        --neo)
+            neo=1
+            ;;
+        *)
+            echo "error: unknown flag '${arg}' (expected --check or --neo)" >&2
+            exit 1
+            ;;
+    esac
+done
+
+if [ "${neo}" -eq 1 ]; then
+    tsconfig="ui-neo/tsconfig.json"
+    entry="ui-neo/src/main.ts"
+    outdir="ui-neo/dist"
+else
+    tsconfig="ui/tsconfig.json"
+    entry="ui/src/main.ts"
+    outdir="ui/dist"
 fi
 
-mkdir -p ui/dist
+if [ "${check}" -eq 1 ]; then
+    tsc -p "${tsconfig}" --noEmit
+fi
+
+mkdir -p "${outdir}"
 
 if command -v esbuild >/dev/null 2>&1; then
     ESBUILD=(esbuild)
@@ -37,9 +64,9 @@ else
     exit 1
 fi
 
-"${ESBUILD[@]}" ui/src/main.ts \
+"${ESBUILD[@]}" "${entry}" \
     --bundle \
     --minify \
     --format=iife \
     --target=es2022 \
-    --outfile=ui/dist/ui.js
+    --outfile="${outdir}/ui.js"

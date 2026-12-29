@@ -4,6 +4,7 @@ target/
 **/*.rs.bk
 *.pdb
 /ui/dist/
+/ui-neo/dist/
 /gen/
 /dist/
 /aur-staging/
