@@ -115,7 +115,12 @@ jobs:
         if: matrix.kind == 'linux-gnu'
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+          sudo apt-get install -y --no-install-recommends \
+            libasound2-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            librsvg2-dev \
+            pkg-config
 
       - name: Install Rust toolchain
         if: matrix.kind != 'linux-musl'
@@ -190,7 +195,7 @@ jobs:
             -w /work \
             rust:alpine \
             sh -eu -c '
-              apk add --no-cache build-base pkgconf alsa-lib-dev
+              apk add --no-cache build-base pkgconf alsa-lib-dev gtk+3.0-dev webkit2gtk-4.1-dev
               RUSTFLAGS="-C target-feature=-crt-static" cargo build --release --locked --target "$TARGET"
               mkdir -p "dist/${PKG_NAME}"
               cp "target/${TARGET}/release/kaltvox" "dist/${PKG_NAME}/kaltvox"
@@ -354,6 +359,14 @@ jobs:
               -e "s|__SHA256_SRC__|${SHA_SRC}|g" \
               "${tmpl}" > "${dir}/PKGBUILD"
 
+            extra_files=(PKGBUILD .SRCINFO)
+            for inst in "packaging/aur/${pkg}"/*.install; do
+              if [ -f "${inst}" ]; then
+                cp "${inst}" "${dir}/"
+                extra_files+=("$(basename "${inst}")")
+              fi
+            done
+
             docker run --rm \
               -v "${PWD}/${dir}:/pkg" \
               archlinux:base-devel \
@@ -365,7 +378,7 @@ jobs:
             sudo chown -R "$(id -u):$(id -g)" "${dir}"
 
             cd "${dir}"
-            git add PKGBUILD .SRCINFO
+            git add "${extra_files[@]}"
             if git diff --cached --quiet; then
               echo "${pkg} already up to date at ${VERSION}."
             else
@@ -377,3 +390,4 @@ jobs:
 
           render_and_push "kaltvox-bin"
           render_and_push "kaltvox"
+          render_and_push "kaltvox-style-neo"
