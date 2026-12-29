@@ -1,6 +1,6 @@
 [package]
 name = "kaltvox"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 authors = ["BlucherSKK <rus.bondarenko2007@gmail.com>"]
 description = "Local music player"

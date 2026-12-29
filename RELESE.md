@@ -1,17 +1,15 @@
-# v0.1.1
+# v0.1.2
 
-Major UI release of **KaltVox** migrating the desktop interface from `eframe`/`egui` to **Tauri v2** with a modular **TypeScript** frontend bundled via **esbuild**, adding **48-language Rust-side localization**, instant placeholder startup with a spinning ASCII torus, album cover loading fixes, and an updated Nightly QA pipeline.
+Republish of the 0.1.1 player plus the optional **Neo** interface style. The 0.1.1 GitHub tag was removed after the release failed to publish `kaltvox-style-neo`, while `kaltvox` and `kaltvox-bin` were already updated on the AUR. This version moves the tag forward so all three packages publish together.
 
 ## What's New
 
-- **Tauri v2 & Modular TypeScript UI**: Replaced `eframe`/`egui` with a Tauri v2 desktop shell and a modular TypeScript UI under `ui/src/`. The frontend is bundled via `esbuild` into a single minified `ui.js` placed next to `config.xml` on client installs (or loaded directly from `ui/dist/ui.js` with `--features testui`). Added `./scripts/build-ui.sh` and updated `./run.sh` to build the UI and launch with `testui`.
-- **48-Language Rust Localization (`i18n`)**: Added per-language translation modules under `src/i18n/<code>/mod.rs` exposing `(&str, &str)` tuple arrays for 48 major Arch Linux languages. The active language is detected automatically from `LC_ALL`, `LC_MESSAGES`, `LANG`, and `LANGUAGE`, and can be overridden in Settings via a custom industrial-styled dropdown persisted in `config.xml`. Localizes the UI, system tray menu, native dialogs, and backend status messages; replaces the empty-artist fallback label with localized *Unknown* / *«Неизвестен»*.
-- **Instant Startup UI (No Monotone Flash)**: Deferred audio sink initialization and moved `redb` cache bootstrapping off the startup path. Initial config is injected into the webview and the window stays hidden until the first full UI frame with the spinning ASCII torus is painted.
+- **Neo UI style**: Alternative dark interface in `ui-neo/`, bundled with `./scripts/build-ui.sh --neo`. It does not replace the default industrial UI inside the player binary.
+- **AUR package `kaltvox-style-neo`**: Installs the Neo bundle to `~/.config/kaltvox/ui.js`. `kaltvox-style-neo --restore` puts the previous UI back. Updating `kaltvox` or `kaltvox-bin` does not overwrite an installed style. The package depends on `kaltvox`, which both `kaltvox` and `kaltvox-bin` provide.
 
-## Fixes & QA
+## Fixes
 
-- **Missing Album Covers Fixed**: Added album-subfolder sibling-cover fallback in `CoverCache`, bumped `TAG_PARSER_VERSION` to `3`, pooled `/cover` protocol requests with `spawn_blocking`, and fixed frontend image loading races.
-- **Nightly QA Updated for New Stack**: Added zero-dependency TypeScript UI tests (`./scripts/test-ui.sh`), Rust `i18n` completeness/placeholder/locale tests, updated `.github/workflows/qa-nightly.yml`, expanded `scripts/lsan.supp`, and refreshed `scripts/generate_qa_report.py` for Tauri v2, TypeScript/`esbuild`, and `redb`.
+- **Linux release builds**: GNU and musl jobs now install GTK, WebKitGTK 4.1, and glib development files. The 0.1.1 `aarch64` build stopped because `glib-2.0.pc` was missing.
 
 ## Supported Platforms
 
@@ -28,7 +26,7 @@ Checksums for every archive are provided in `SHA256SUMS.txt`.
 
 - Pre-built binary package: `kaltvox-bin`
 - Build from source package: `kaltvox`
-- Optional Neo UI style: `kaltvox-style-neo` (installs `~/.config/kaltvox/ui.js`; `kaltvox-style-neo --restore` brings back the default UI)
+- Optional Neo UI style: `kaltvox-style-neo`
 
 ## License
 
