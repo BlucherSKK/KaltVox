@@ -18,7 +18,10 @@
 
 //! Factorio-style panels. Each panel is a fixed block; the XML file places and paints it.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, TryRecvError};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, CornerRadius, CursorIcon, FontId, Rect, Sense, Stroke, Vec2};
@@ -26,7 +29,278 @@ use eframe::egui::{self, Color32, CornerRadius, CursorIcon, FontId, Rect, Sense,
 use crate::audio::{self, BANDS};
 use crate::config::{self, Block, Config};
 use crate::library::Library;
-use crate::player::{self, Player, PlaylistMembership};
+use crate::player::{self, CachedThumb, LruMap, Player, PlaylistMembership};
+use crate::store::CoverHash;
+
+const FULL_TEX_CACHE_CAP: usize = 16;
+const ROW_TEX_CACHE_CAP: usize = 512;
+const ROW_PREFETCH_QUEUE_CAP: usize = 192;
+const ROW_DECODE_APPLY_CAP: usize = 64;
+const ROW_DECODE_RECV_CAP: usize = 256;
+
+const SCROLL_SENSITIVITY: f32 = 2.0;
+const SCROLL_INERTIA_DECAY: f32 = 0.22;
+const SCROLL_STOP_DISTANCE: f32 = 0.75;
+const SCROLL_MAX_VEL: f32 = 16_000.0;
+
+struct ParsedBlock {
+    name: String,
+    block: Block,
+    z_index: i32,
+    opacity: f32,
+    bg: Color32,
+    text: Color32,
+    border_px: f32,
+    border_color: Color32,
+    accent: Color32,
+    font_size: f32,
+    title: String,
+    title_upper: String,
+    header_h: f32,
+    header_bg: Color32,
+    header_fg: Color32,
+}
+
+impl ParsedBlock {
+    fn from_config(config: &Config, name: &str, window_accent: Color32) -> Option<Self> {
+        let block = config.block(name)?;
+        let opacity = config::number(block, "opacity", 1.0).clamp(0.0, 1.0);
+        let bg = paint_color(block, "background").unwrap_or(rgb(0x3c, 0x34, 0x2c));
+        let text = paint_color(block, "color").unwrap_or(TEXT_PRIMARY);
+        let border_px = config::number(block, "border", 0.0).max(0.0);
+        let border_color = paint_color(block, "borderColor").unwrap_or(BORDER);
+        let accent = window_accent;
+        let font_size = config::number(block, "fontSize", 14.0).clamp(10.0, 32.0);
+        let title = config::text(block, "title").to_string();
+        let title_upper = title.to_uppercase();
+        let header_h = if name == "titleBar" || name == "tracksDok" || title.is_empty() {
+            0.0
+        } else {
+            config::number(block, "headerHeight", 24.0).clamp(16.0, 48.0)
+        };
+        let header_bg = paint_color(block, "headerBackground").unwrap_or(lighten(bg, 18));
+        let header_fg = paint_color(block, "headerColor").unwrap_or(AMBER);
+        Some(Self {
+            name: name.to_string(),
+            block: block.clone(),
+            z_index: config::z_index(block),
+            opacity,
+            bg,
+            text,
+            border_px,
+            border_color,
+            accent,
+            font_size,
+            title,
+            title_upper,
+            header_h,
+            header_bg,
+            header_fg,
+        })
+    }
+}
+
+struct LayoutCache {
+    window_bg: Color32,
+    tracks_panel_bg: Color32,
+    tracks_panel_edge: Color32,
+    tracks_block: Option<Block>,
+    blocks: Vec<ParsedBlock>,
+    settings_block: Option<ParsedBlock>,
+}
+
+impl LayoutCache {
+    fn from_config(config: &Config) -> Self {
+        let window_block = config.block("window");
+        let window_bg = window_block
+            .and_then(|b| paint_color(b, "background"))
+            .unwrap_or(rgb(0x1e, 0x1a, 0x16));
+        let window_accent = window_block.and_then(|b| paint_color(b, "accent")).unwrap_or(ACCENT);
+        let tracks_raw = config.block("tracksDok");
+        let tracks_panel_bg =
+            tracks_raw.and_then(|b| paint_color(b, "background")).unwrap_or(rgb(0x3c, 0x34, 0x2c));
+        let tracks_panel_edge =
+            tracks_raw.and_then(|b| paint_color(b, "borderColor")).unwrap_or(BORDER);
+        let mut blocks = Vec::new();
+        for name in [
+            "titleBar",
+            "playlistDok",
+            "trackTabs",
+            "tracksDok",
+            "nowPlaying",
+            "visualizer",
+            "transport",
+        ] {
+            if let Some(raw) = config.block(name) {
+                if config::visible(raw) {
+                    if let Some(parsed) = ParsedBlock::from_config(config, name, window_accent) {
+                        blocks.push(parsed);
+                    }
+                }
+            }
+        }
+        blocks.sort_by_key(|b| b.z_index);
+        let settings_block = ParsedBlock::from_config(config, "settings", window_accent);
+        Self {
+            window_bg,
+            tracks_panel_bg,
+            tracks_panel_edge,
+            tracks_block: tracks_raw.cloned(),
+            blocks,
+            settings_block,
+        }
+    }
+}
+
+struct RowDecodeJob {
+    hash: CoverHash,
+    gen: u64,
+    target_px: u32,
+    sigma_px: f32,
+    bytes: Arc<[u8]>,
+}
+
+struct RowDecodeDone {
+    hash: CoverHash,
+    gen: u64,
+    image: Option<egui::ColorImage>,
+}
+
+struct RowDecodeQueue {
+    visible: VecDeque<RowDecodeJob>,
+    prefetch: VecDeque<RowDecodeJob>,
+    closed: bool,
+}
+
+struct RowCoverWorker {
+    queue: Arc<(Mutex<RowDecodeQueue>, Condvar)>,
+    rx: Receiver<RowDecodeDone>,
+    gen: Arc<AtomicU64>,
+}
+
+impl RowCoverWorker {
+    fn spawn(ctx: egui::Context) -> Self {
+        let queue = Arc::new((
+            Mutex::new(RowDecodeQueue {
+                visible: VecDeque::new(),
+                prefetch: VecDeque::new(),
+                closed: false,
+            }),
+            Condvar::new(),
+        ));
+        let (done_tx, done_rx) = mpsc::channel::<RowDecodeDone>();
+        let gen = Arc::new(AtomicU64::new(0));
+        let worker_count =
+            std::thread::available_parallelism().map(|n| n.get().clamp(2, 4)).unwrap_or(2);
+        for _ in 0..worker_count {
+            let queue = Arc::clone(&queue);
+            let done_tx = done_tx.clone();
+            let gen_worker = Arc::clone(&gen);
+            let ctx = ctx.clone();
+            std::thread::spawn(move || {
+                loop {
+                    let job = {
+                        let (lock, cvar) = &*queue;
+                        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        while q.visible.is_empty() && q.prefetch.is_empty() && !q.closed {
+                            q = cvar.wait(q).unwrap_or_else(|e| e.into_inner());
+                        }
+                        if let Some(job) = q.visible.pop_front().or_else(|| q.prefetch.pop_front())
+                        {
+                            job
+                        } else {
+                            break;
+                        }
+                    };
+                    if job.gen != gen_worker.load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let image = image::load_from_memory(&job.bytes).ok().map(|img| {
+                        let rgba = resample_and_blur_cover(&img, job.target_px, job.sigma_px);
+                        let size = [rgba.width() as usize, rgba.height() as usize];
+                        egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+                    });
+                    if done_tx
+                        .send(RowDecodeDone {
+                            hash: job.hash,
+                            gen: job.gen,
+                            image,
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+        }
+        Self {
+            queue,
+            rx: done_rx,
+            gen,
+        }
+    }
+
+    fn enqueue(&self, job: RowDecodeJob, visible: bool) -> bool {
+        let (lock, cvar) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if q.closed {
+            return false;
+        }
+        if visible {
+            q.visible.push_front(job);
+            cvar.notify_one();
+            true
+        } else if q.prefetch.len() >= ROW_PREFETCH_QUEUE_CAP {
+            false
+        } else {
+            q.prefetch.push_back(job);
+            cvar.notify_one();
+            true
+        }
+    }
+
+    fn promote(&self, hash: CoverHash) {
+        let (lock, cvar) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = q.prefetch.iter().position(|job| job.hash == hash) {
+            if let Some(job) = q.prefetch.remove(pos) {
+                q.visible.push_front(job);
+                cvar.notify_one();
+            }
+        } else if let Some(pos) = q.visible.iter().position(|job| job.hash == hash) {
+            if pos > 0 {
+                if let Some(job) = q.visible.remove(pos) {
+                    q.visible.push_front(job);
+                }
+            }
+        }
+    }
+
+    fn current_gen(&self) -> u64 {
+        self.gen.load(Ordering::Relaxed)
+    }
+
+    fn bump_gen(&self) -> u64 {
+        let next = self.gen.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        let (lock, _) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.visible.clear();
+        q.prefetch.clear();
+        next
+    }
+}
+
+impl Drop for RowCoverWorker {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.queue;
+        let mut q = lock.lock().unwrap_or_else(|e| e.into_inner());
+        q.closed = true;
+        q.visible.clear();
+        q.prefetch.clear();
+        cvar.notify_all();
+    }
+}
 
 const DARK_BG: Color32 = Color32::from_rgb(0x2a, 0x24, 0x1e);
 const PANEL_BG: Color32 = Color32::from_rgb(0x3c, 0x34, 0x2c);
@@ -82,6 +356,27 @@ struct OpenContextMenu {
     playlist_submenu_open: bool,
 }
 
+struct PlaylistDrag {
+    playlist_index: usize,
+    rows: Vec<usize>,
+    label: String,
+}
+
+struct MetadataEditorState {
+    track_index: usize,
+    path: std::path::PathBuf,
+    meta: crate::library::TrackMetadata,
+    cover_edit: crate::library::CoverEdit,
+    cover_preview: Option<egui::TextureHandle>,
+    format_label: String,
+    duration: Duration,
+    bitrate: Option<u32>,
+    sample_rate: Option<u32>,
+    channels: Option<u8>,
+    file_size: u64,
+    error: Option<String>,
+}
+
 enum ModalDialog {
     PickPlaylist {
         tracks: Vec<usize>,
@@ -91,6 +386,7 @@ enum ModalDialog {
         playlist_index: usize,
         playlist_name: String,
     },
+    EditMetadata(Box<MetadataEditorState>),
 }
 
 const ROW_H: f32 = 28.0;
@@ -116,11 +412,18 @@ pub struct KaltVoxApp {
     thumb_blur_draft: String,
     cover_for: Option<String>,
     cover: Option<egui::TextureHandle>,
-    cover_hashes: HashMap<String, Option<(usize, u64, u64)>>,
-    full_textures: HashMap<(usize, u64, u64), egui::TextureHandle>,
-    row_textures: HashMap<(usize, u64, u64), egui::TextureHandle>,
+    cover_hashes: HashMap<String, Option<CoverHash>>,
+    full_textures: LruMap<CoverHash, egui::TextureHandle>,
+    row_textures: LruMap<CoverHash, egui::TextureHandle>,
+    row_decode_inflight: HashSet<CoverHash>,
+    row_decode_failed: HashSet<CoverHash>,
+    row_decode_worker: RowCoverWorker,
     row_tex_key: (u32, u32),
     cover_generation: u64,
+    theme_applied: bool,
+    layout_cache: LayoutCache,
+    cached_groups: Vec<ArtistGroup>,
+    cached_groups_gen: u64,
     close_saved: bool,
     center: CenterTab,
     followed_playlist: bool,
@@ -136,6 +439,7 @@ pub struct KaltVoxApp {
     chosen_playlist_id: Option<usize>,
     context_menu: Option<OpenContextMenu>,
     modal: Option<ModalDialog>,
+    playlist_drag: Option<PlaylistDrag>,
     _tray: Option<crate::tray::TrayHandle>,
     tray_rx: std::sync::mpsc::Receiver<crate::tray::TrayCommand>,
 }
@@ -152,12 +456,14 @@ impl KaltVoxApp {
             thumb_size: config.thumb_size,
             thumb_blur: config.thumb_blur,
         });
+        let layout_cache = LayoutCache::from_config(&config);
         let mut player = Player::new(config);
         let ctx = cc.egui_ctx.clone();
         player.set_notify(std::sync::Arc::new(move || ctx.request_repaint()));
         if !donut_test_mode() {
             player.bootstrap();
         }
+        let row_decode_worker = RowCoverWorker::spawn(cc.egui_ctx.clone());
         let (tray, tray_rx) = crate::tray::spawn(cc.egui_ctx.clone());
         let cover_generation = player.cover_generation();
         Self {
@@ -171,10 +477,17 @@ impl KaltVoxApp {
             cover_for: None,
             cover: None,
             cover_hashes: HashMap::new(),
-            full_textures: HashMap::new(),
-            row_textures: HashMap::new(),
+            full_textures: LruMap::new(FULL_TEX_CACHE_CAP),
+            row_textures: LruMap::new(ROW_TEX_CACHE_CAP),
+            row_decode_inflight: HashSet::new(),
+            row_decode_failed: HashSet::new(),
+            row_decode_worker,
             row_tex_key: (0, 0),
             cover_generation,
+            theme_applied: false,
+            layout_cache,
+            cached_groups: Vec::new(),
+            cached_groups_gen: u64::MAX,
             close_saved: false,
             center: CenterTab::Library,
             followed_playlist: false,
@@ -190,6 +503,7 @@ impl KaltVoxApp {
             chosen_playlist_id: None,
             context_menu: None,
             modal: None,
+            playlist_drag: None,
             _tray: tray,
             tray_rx,
         }
@@ -338,12 +652,51 @@ impl eframe::App for KaltVoxApp {
                 }
             }
         }
-        let changed = self.player.poll() || tray_changed;
+        let mut changed = self.player.poll() || tray_changed;
+        let current_decode_gen = self.row_decode_worker.current_gen();
+        let mut received = 0usize;
+        let mut applied = 0usize;
+        loop {
+            match self.row_decode_worker.rx.try_recv() {
+                Ok(done) => {
+                    received += 1;
+                    if done.gen == current_decode_gen {
+                        self.row_decode_inflight.remove(&done.hash);
+                        match done.image {
+                            Some(color) => {
+                                let tex = ctx.load_texture(
+                                    "kaltvox-row-cover",
+                                    color,
+                                    egui::TextureOptions::LINEAR,
+                                );
+                                self.row_textures.insert(done.hash, tex);
+                                self.row_decode_failed.remove(&done.hash);
+                                changed = true;
+                            }
+                            None => {
+                                self.row_decode_failed.insert(done.hash);
+                            }
+                        }
+                        applied += 1;
+                    }
+                    if applied >= ROW_DECODE_APPLY_CAP || received >= ROW_DECODE_RECV_CAP {
+                        ctx.request_repaint();
+                        break;
+                    }
+                }
+                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
+            }
+        }
         let viz_active = self.update_visualizer();
         self.sync_cover(ctx);
-        self.theme(ctx);
+        if !self.theme_applied {
+            self.theme(ctx);
+            self.theme_applied = true;
+        }
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
-            if self.modal.is_some() {
+            if self.playlist_drag.is_some() {
+                self.playlist_drag = None;
+            } else if self.modal.is_some() {
                 self.modal = None;
             } else if self.context_menu.is_some() {
                 self.context_menu = None;
@@ -366,55 +719,40 @@ impl eframe::App for KaltVoxApp {
             self.player.save();
             self.close_saved = true;
         }
-        if changed
-            || self.player.is_playing()
-            || !self.player.library_ready()
-            || viz_active
-            || donut_test_mode()
+        let minimized = ctx.input(|input| input.viewport().minimized.unwrap_or(false));
+        if !minimized
+            && (changed
+                || viz_active
+                || !self.player.library_ready()
+                || donut_test_mode()
+                || self.playlist_drag.is_some())
         {
             ctx.request_repaint();
-        } else {
+        } else if self.player.is_playing() && !minimized {
             ctx.request_repaint_after(Duration::from_millis(200));
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(500));
         }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        let bg = self
-            .player
-            .config
-            .block("window")
-            .and_then(|block| paint_color(block, "background"))
-            .unwrap_or(rgb(0x1e, 0x1a, 0x16));
+        let bg = self.layout_cache.window_bg;
         let screen = egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(bg).inner_margin(0.0))
             .show(ui, |ui| {
                 let screen = ui.max_rect();
                 resize_edges(ui.ctx(), screen);
-                let mut blocks = Vec::new();
-                for name in [
-                    "titleBar",
-                    "playlistDok",
-                    "trackTabs",
-                    "tracksDok",
-                    "nowPlaying",
-                    "visualizer",
-                    "transport",
-                ] {
-                    let Some(block) = self.player.config.block(name) else {
-                        continue;
-                    };
-                    if config::visible(block) {
-                        blocks.push(block.clone());
-                    }
-                }
-                blocks.sort_by_key(|block| config::z_index(block));
-                for block in blocks {
-                    let placed = config::place(&block, screen.width(), screen.height());
+                for index in 0..self.layout_cache.blocks.len() {
+                    let placed = config::place(
+                        &self.layout_cache.blocks[index].block,
+                        screen.width(),
+                        screen.height(),
+                    );
                     let rect = Rect::from_min_size(
                         screen.min + Vec2::new(placed.x, placed.y),
                         Vec2::new(placed.w, placed.h),
                     );
-                    self.draw_block(ui, &block, rect, screen);
+                    self.draw_parsed_block(ui, index, false, rect, screen);
                 }
                 screen
             })
@@ -432,6 +770,9 @@ impl KaltVoxApp {
             self.cover_hashes.clear();
             self.full_textures.clear();
             self.row_textures.clear();
+            self.row_decode_inflight.clear();
+            self.row_decode_failed.clear();
+            self.row_decode_worker.bump_gen();
             self.cover = None;
             self.cover_for = None;
             self.lib_selected.clear();
@@ -463,49 +804,90 @@ impl KaltVoxApp {
         self.cover = path.and_then(|p| self.cover_for_path(ctx, &p));
     }
 
-    fn draw_block(&mut self, ui: &mut egui::Ui, block: &Block, rect: Rect, screen: Rect) {
+    fn draw_parsed_block(
+        &mut self,
+        ui: &mut egui::Ui,
+        index: usize,
+        is_settings: bool,
+        rect: Rect,
+        screen: Rect,
+    ) {
         if rect.width() < 4.0 || rect.height() < 4.0 {
             return;
         }
-        let opacity = config::number(block, "opacity", 1.0).clamp(0.0, 1.0);
-        let bg = paint_color(block, "background").unwrap_or(rgb(0x3c, 0x34, 0x2c));
-        let text = paint_color(block, "color").unwrap_or(TEXT_PRIMARY);
-        let border_px = config::number(block, "border", 0.0).max(0.0);
-        let border_color = paint_color(block, "borderColor").unwrap_or(BORDER);
-        let accent = self
-            .player
-            .config
-            .block("window")
-            .and_then(|item| paint_color(item, "accent"))
-            .or_else(|| paint_color(block, "accent"))
-            .unwrap_or(ACCENT);
-        let font_size = config::number(block, "fontSize", 14.0).clamp(10.0, 32.0);
-        let pad = config::resolve_edges(block, "padding", rect.width(), rect.height());
-        let title = config::text(block, "title");
-        let header_h = if block.name == "titleBar" || block.name == "tracksDok" || title.is_empty()
-        {
-            0.0
+        let (
+            name,
+            opacity,
+            bg,
+            text,
+            border_px,
+            border_color,
+            accent,
+            font_size,
+            header_h,
+            header_bg,
+            header_fg,
+            title_upper,
+            pad,
+        ) = {
+            let pb_opt = if is_settings {
+                self.layout_cache.settings_block.as_ref()
+            } else {
+                self.layout_cache.blocks.get(index)
+            };
+            let Some(pb) = pb_opt else {
+                return;
+            };
+            (
+                pb.name.as_str(),
+                pb.opacity,
+                pb.bg,
+                pb.text,
+                pb.border_px,
+                pb.border_color,
+                pb.accent,
+                pb.font_size,
+                pb.header_h,
+                pb.header_bg,
+                pb.header_fg,
+                pb.title_upper.as_str(),
+                config::resolve_edges(&pb.block, "padding", rect.width(), rect.height()),
+            )
+        };
+        let is_title_bar = name == "titleBar";
+        let is_settings_panel = name == "settings";
+        let is_track_tabs = name == "trackTabs";
+        let title_owned = if is_title_bar {
+            if is_settings {
+                self.layout_cache
+                    .settings_block
+                    .as_ref()
+                    .map(|b| b.title.clone())
+                    .unwrap_or_default()
+            } else {
+                self.layout_cache.blocks.get(index).map(|b| b.title.clone()).unwrap_or_default()
+            }
         } else {
-            config::number(block, "headerHeight", 24.0).clamp(16.0, 48.0)
+            String::new()
+        };
+        let kind_tag = match name {
+            "titleBar" => 1u8,
+            "playlistDok" => 2,
+            "tracksDok" => 3,
+            "nowPlaying" => 4,
+            "visualizer" => 5,
+            "transport" => 6,
+            "settings" => 7,
+            _ => 0,
         };
 
-        if block.name == "trackTabs" {
-            let tracks_panel = self
-                .player
-                .config
-                .block("tracksDok")
-                .and_then(|item| paint_color(item, "background"))
-                .unwrap_or(rgb(0x3c, 0x34, 0x2c));
-            let tracks_edge = self
-                .player
-                .config
-                .block("tracksDok")
-                .and_then(|item| paint_color(item, "borderColor"))
-                .unwrap_or(BORDER);
+        if is_track_tabs {
+            let tracks_panel = self.layout_cache.tracks_panel_bg;
+            let tracks_edge = self.layout_cache.tracks_panel_edge;
             let tracks_top = self
-                .player
-                .config
-                .block("tracksDok")
+                .layout_cache
+                .tracks_block
+                .as_ref()
                 .map(|item| screen.top() + config::place(item, screen.width(), screen.height()).y)
                 .unwrap_or(rect.bottom());
             self.paint_track_tabs(
@@ -522,10 +904,9 @@ impl KaltVoxApp {
         let painter = ui.painter();
         paint_plate(painter, rect, bg, border_color, border_px, opacity);
         let inner = rect.shrink(border_px);
+        let mut close_settings_clicked = false;
         if header_h > 0.0 {
             let header = Rect::from_min_size(inner.min, Vec2::new(inner.width(), header_h));
-            let header_bg = paint_color(block, "headerBackground").unwrap_or(lighten(bg, 18));
-            let header_fg = paint_color(block, "headerColor").unwrap_or(AMBER);
             painter.rect_filled(header, CornerRadius::ZERO, mul(header_bg, opacity));
             painter.line_segment(
                 [header.left_bottom(), header.right_bottom()],
@@ -535,11 +916,11 @@ impl KaltVoxApp {
             painter.text(
                 header.left_center() + Vec2::new(10.0, 0.0),
                 egui::Align2::LEFT_CENTER,
-                title.to_uppercase(),
+                title_upper,
                 FontId::proportional(header_font),
                 mul(header_fg, opacity),
             );
-            if block.name == "settings" {
+            if is_settings_panel {
                 let close = Rect::from_min_size(
                     egui::pos2(header.right() - header_h, header.top()),
                     Vec2::splat(header_h),
@@ -548,9 +929,12 @@ impl KaltVoxApp {
                     ui.interact(close, ui.scope_id().with("settings-close"), Sense::click());
                 paint_icon(painter, close.shrink(7.0), Icon::Close, mul(header_fg, opacity));
                 if response.clicked() {
-                    self.cancel_settings();
+                    close_settings_clicked = true;
                 }
             }
+        }
+        if close_settings_clicked {
+            self.cancel_settings();
         }
 
         let content = Rect::from_min_max(
@@ -578,14 +962,14 @@ impl KaltVoxApp {
             .text_styles
             .insert(egui::TextStyle::Button, FontId::proportional(font_size));
         child.style_mut().visuals.override_text_color = Some(text);
-        match block.name.as_str() {
-            "titleBar" => self.title_bar(&mut child, title, text, accent),
-            "playlistDok" => self.playlist_dock(&mut child, text, accent),
-            "tracksDok" => self.tracks_dock(&mut child, text, accent),
-            "nowPlaying" => self.now_playing(&mut child, text, accent),
-            "visualizer" => self.visualizer(&mut child, accent, border_color),
-            "transport" => self.transport(&mut child, text, accent, border_color),
-            "settings" => self.settings_panel(&mut child, text),
+        match kind_tag {
+            1 => self.title_bar(&mut child, &title_owned, text, accent),
+            2 => self.playlist_dock(&mut child, text, accent),
+            3 => self.tracks_dock(&mut child, text, accent),
+            4 => self.now_playing(&mut child, text, accent),
+            5 => self.visualizer(&mut child, accent, border_color),
+            6 => self.transport(&mut child, text, accent, border_color),
+            7 => self.settings_panel(&mut child, text),
             _ => {}
         }
     }
@@ -814,206 +1198,259 @@ impl KaltVoxApp {
             self.scan_view(ui, accent);
             return;
         }
-        let Some(groups) = self.library_groups() else {
+        self.ensure_groups_cache();
+        if self.cached_groups.is_empty() && self.player.library().is_none() {
             ui.add_space(6.0);
             ui.label(egui::RichText::new("Library").size(14.0).color(accent));
             ui.label(
                 egui::RichText::new("Choose a music folder in Settings.").size(14.0).color(muted),
             );
             return;
-        };
+        }
         let playing = self.player.playing_index();
-        let visible_order: Vec<usize> = groups
-            .iter()
-            .filter(|group| self.open_artists.contains(&group.artist))
-            .flat_map(|group| {
-                group
-                    .albums
-                    .iter()
-                    .filter(|album| {
-                        self.open_albums.contains(&format!("{}\0{}", group.artist, album.name))
-                    })
-                    .flat_map(|album| album.tracks.iter().copied())
-            })
-            .collect();
+        let groups = std::mem::take(&mut self.cached_groups);
+        let mut lazy_visible_order: Option<Vec<usize>> = None;
+        let compute_visible = |groups: &[ArtistGroup],
+                               open_artists: &HashSet<String>,
+                               open_albums: &HashSet<String>|
+         -> Vec<usize> {
+            groups
+                .iter()
+                .filter(|group| open_artists.contains(&group.artist))
+                .flat_map(|group| {
+                    group
+                        .albums
+                        .iter()
+                        .filter(|album| open_albums.contains(&album.key))
+                        .flat_map(|album| album.tracks.iter().copied())
+                })
+                .collect()
+        };
         let mut pending_menu: Option<(egui::Pos2, ContextMenuKind)> = None;
+        let scroll_vel_y = current_scroll_vel_y(ctx, "library-groups");
         ui.scope(|ui| {
-            apply_factorio_scroll(ui);
-            egui::ScrollArea::vertical()
-                .id_salt("library-groups")
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    for group in &groups {
-                        let artist_open = self.open_artists.contains(&group.artist);
-                        let artist_resp = disclosure(ui, &group.label, artist_open, AMBER, true);
-                        if artist_resp.clicked() {
-                            if artist_open {
-                                self.open_artists.remove(&group.artist);
+            inertial_scroll_show(ui, "library-groups", [false, false], None, |ui| {
+                let thumb_size = self.player.config.thumb_size.clamp(20.0, 96.0);
+                let row_h = (thumb_size + 8.0).max(28.0);
+                let (expand_top, expand_bottom) = if scroll_vel_y > 20.0 {
+                    ((row_h * 10.0).max(320.0), (row_h * 32.0).max(960.0))
+                } else if scroll_vel_y < -20.0 {
+                    ((row_h * 32.0).max(960.0), (row_h * 10.0).max(320.0))
+                } else {
+                    ((row_h * 20.0).max(640.0), (row_h * 20.0).max(640.0))
+                };
+                let visible_clip = ui.clip_rect();
+                let prefetch_clip = Rect::from_min_max(
+                    egui::pos2(visible_clip.left(), visible_clip.top() - expand_top),
+                    egui::pos2(visible_clip.right(), visible_clip.bottom() + expand_bottom),
+                );
+                let mut prefetch_candidates: Vec<(f32, usize)> = Vec::new();
+                for group in &groups {
+                    let artist_open = self.open_artists.contains(&group.artist);
+                    let artist_resp = disclosure(ui, &group.label, artist_open, AMBER, true);
+                    if artist_resp.clicked() {
+                        if artist_open {
+                            self.open_artists.remove(&group.artist);
+                        } else {
+                            self.open_artists.insert(group.artist.clone());
+                        }
+                    }
+                    if artist_resp.secondary_clicked() {
+                        let artist_tracks: Vec<usize> = group
+                            .albums
+                            .iter()
+                            .flat_map(|album| album.tracks.iter().copied())
+                            .collect();
+                        if !artist_tracks.is_empty() {
+                            let pos = artist_resp
+                                .interact_pointer_pos()
+                                .unwrap_or(artist_resp.rect.left_bottom());
+                            pending_menu = Some((
+                                pos,
+                                ContextMenuKind::LibraryTracks {
+                                    play_start: artist_tracks[0],
+                                    tracks: artist_tracks,
+                                    title: group.label.clone(),
+                                    header: Some(group.label.clone()),
+                                    single_library_track: false,
+                                },
+                            ));
+                        }
+                    }
+                    if !artist_open {
+                        continue;
+                    }
+                    for album in &group.albums {
+                        let album_open = self.open_albums.contains(&album.key);
+                        let album_resp =
+                            disclosure(ui, &album.label, album_open, TEXT_SECONDARY, false);
+                        if album_resp.clicked() {
+                            if album_open {
+                                self.open_albums.remove(&album.key);
                             } else {
-                                self.open_artists.insert(group.artist.clone());
+                                self.open_albums.insert(album.key.clone());
                             }
                         }
-                        if artist_resp.secondary_clicked() {
-                            let artist_tracks: Vec<usize> = group
-                                .albums
-                                .iter()
-                                .flat_map(|album| album.tracks.iter().copied())
-                                .collect();
-                            if !artist_tracks.is_empty() {
-                                let pos = artist_resp
-                                    .interact_pointer_pos()
-                                    .unwrap_or(artist_resp.rect.left_bottom());
-                                pending_menu = Some((
-                                    pos,
-                                    ContextMenuKind::LibraryTracks {
-                                        play_start: artist_tracks[0],
-                                        tracks: artist_tracks,
-                                        title: group.label.clone(),
-                                        header: Some(group.label.clone()),
-                                        single_library_track: false,
-                                    },
-                                ));
-                            }
+                        if album_resp.secondary_clicked() && !album.tracks.is_empty() {
+                            let pos = album_resp
+                                .interact_pointer_pos()
+                                .unwrap_or(album_resp.rect.left_bottom());
+                            pending_menu = Some((
+                                pos,
+                                ContextMenuKind::LibraryTracks {
+                                    play_start: album.tracks[0],
+                                    tracks: album.tracks.clone(),
+                                    title: album.label.clone(),
+                                    header: Some(album.label.clone()),
+                                    single_library_track: false,
+                                },
+                            ));
                         }
-                        if !artist_open {
+                        if !album_open {
                             continue;
                         }
-                        for album in &group.albums {
-                            let key = format!("{}\0{}", group.artist, album.name);
-                            let album_open = self.open_albums.contains(&key);
-                            let album_resp =
-                                disclosure(ui, &album.label, album_open, TEXT_SECONDARY, false);
-                            if album_resp.clicked() {
-                                if album_open {
-                                    self.open_albums.remove(&key);
+                        for &index in &album.tracks {
+                            let (rect, response) = ui.allocate_exact_size(
+                                Vec2::new(ui.available_width(), row_h),
+                                Sense::click(),
+                            );
+                            if !prefetch_clip.intersects(rect) {
+                                continue;
+                            }
+                            if !visible_clip.intersects(rect) {
+                                let dist = if rect.top() >= visible_clip.bottom() {
+                                    rect.top() - visible_clip.bottom()
                                 } else {
-                                    self.open_albums.insert(key);
+                                    visible_clip.top() - rect.bottom()
+                                };
+                                prefetch_candidates.push((dist.max(0.0), index));
+                                continue;
+                            }
+                            let Some(line) = self.track_line(index, playing) else {
+                                continue;
+                            };
+                            let cover = self.row_cover_for_path(ctx, &line.path);
+                            if ui.is_rect_visible(rect) {
+                                let paint_rect = Rect::from_min_max(
+                                    egui::pos2(rect.left() + 20.0, rect.top()),
+                                    rect.max,
+                                );
+                                paint_covered_row(
+                                    ui,
+                                    paint_rect,
+                                    &response,
+                                    &line,
+                                    cover.as_ref(),
+                                    false,
+                                    thumb_size,
+                                    text,
+                                    accent,
+                                    muted,
+                                );
+                            }
+                            if response.clicked() {
+                                let (ctrl, shift) = ui.input(|i| {
+                                    (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift)
+                                });
+                                if shift {
+                                    if !ctrl {
+                                        self.lib_selected.clear();
+                                    }
+                                    let visible_order =
+                                        lazy_visible_order.get_or_insert_with(|| {
+                                            compute_visible(
+                                                &groups,
+                                                &self.open_artists,
+                                                &self.open_albums,
+                                            )
+                                        });
+                                    if let (Some(a), Some(b)) = (
+                                        self.lib_anchor.and_then(|anc| {
+                                            visible_order.iter().position(|&t| t == anc)
+                                        }),
+                                        visible_order.iter().position(|&t| t == index),
+                                    ) {
+                                        for &t in &visible_order[a.min(b)..=a.max(b)] {
+                                            self.lib_selected.insert(t);
+                                        }
+                                    } else {
+                                        self.lib_selected.insert(index);
+                                        self.lib_anchor = Some(index);
+                                    }
+                                } else if ctrl {
+                                    if !self.lib_selected.remove(&index) {
+                                        self.lib_selected.insert(index);
+                                    }
+                                    self.lib_anchor = Some(index);
+                                } else {
+                                    self.lib_selected.clear();
+                                    self.lib_selected.insert(index);
+                                    self.lib_anchor = Some(index);
+                                    self.play_library_track(index);
                                 }
                             }
-                            if album_resp.secondary_clicked() && !album.tracks.is_empty() {
-                                let pos = album_resp
+                            if response.secondary_clicked() {
+                                if !self.lib_selected.contains(&index) {
+                                    self.lib_selected.clear();
+                                    self.lib_selected.insert(index);
+                                    self.lib_anchor = Some(index);
+                                }
+                                let visible_order = lazy_visible_order.get_or_insert_with(|| {
+                                    compute_visible(&groups, &self.open_artists, &self.open_albums)
+                                });
+                                let mut tracks: Vec<usize> = visible_order
+                                    .iter()
+                                    .copied()
+                                    .filter(|t| self.lib_selected.contains(t))
+                                    .collect();
+                                if tracks.is_empty() {
+                                    tracks.push(index);
+                                }
+                                let len = tracks.len();
+                                let (title, header, single_library_track) = if len == 1 {
+                                    (line.title.clone(), None, true)
+                                } else {
+                                    let label = format!("Выбрано треков: {len}");
+                                    (label.clone(), Some(label), false)
+                                };
+                                let pos = response
                                     .interact_pointer_pos()
-                                    .unwrap_or(album_resp.rect.left_bottom());
+                                    .unwrap_or(response.rect.left_bottom());
                                 pending_menu = Some((
                                     pos,
                                     ContextMenuKind::LibraryTracks {
-                                        play_start: album.tracks[0],
-                                        tracks: album.tracks.clone(),
-                                        title: album.label.clone(),
-                                        header: Some(album.label.clone()),
-                                        single_library_track: false,
+                                        tracks,
+                                        play_start: index,
+                                        title,
+                                        header,
+                                        single_library_track,
                                     },
                                 ));
-                            }
-                            if !album_open {
-                                continue;
-                            }
-                            let thumb_size = self.player.config.thumb_size.clamp(20.0, 96.0);
-                            let row_h = (thumb_size + 8.0).max(28.0);
-                            let clip = ui.clip_rect().expand((row_h * 4.0).max(144.0));
-                            for &index in &album.tracks {
-                                let (rect, response) = ui.allocate_exact_size(
-                                    Vec2::new(ui.available_width(), row_h),
-                                    Sense::click(),
-                                );
-                                if !clip.intersects(rect) {
-                                    continue;
-                                }
-                                let Some(line) = self.track_line(index, playing) else {
-                                    continue;
-                                };
-                                let cover = self.row_cover_for_path(ctx, &line.path);
-                                if ui.is_rect_visible(rect) {
-                                    let paint_rect = Rect::from_min_max(
-                                        egui::pos2(rect.left() + 20.0, rect.top()),
-                                        rect.max,
-                                    );
-                                    paint_covered_row(
-                                        ui,
-                                        paint_rect,
-                                        &response,
-                                        &line,
-                                        cover.as_ref(),
-                                        false,
-                                        thumb_size,
-                                        text,
-                                        accent,
-                                        muted,
-                                    );
-                                }
-                                if response.clicked() {
-                                    let (ctrl, shift) = ui.input(|i| {
-                                        (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift)
-                                    });
-                                    if shift {
-                                        if !ctrl {
-                                            self.lib_selected.clear();
-                                        }
-                                        if let (Some(a), Some(b)) = (
-                                            self.lib_anchor.and_then(|anc| {
-                                                visible_order.iter().position(|&t| t == anc)
-                                            }),
-                                            visible_order.iter().position(|&t| t == index),
-                                        ) {
-                                            for &t in &visible_order[a.min(b)..=a.max(b)] {
-                                                self.lib_selected.insert(t);
-                                            }
-                                        } else {
-                                            self.lib_selected.insert(index);
-                                            self.lib_anchor = Some(index);
-                                        }
-                                    } else if ctrl {
-                                        if !self.lib_selected.remove(&index) {
-                                            self.lib_selected.insert(index);
-                                        }
-                                        self.lib_anchor = Some(index);
-                                    } else {
-                                        self.lib_selected.clear();
-                                        self.lib_selected.insert(index);
-                                        self.lib_anchor = Some(index);
-                                        self.play_library_track(index);
-                                    }
-                                }
-                                if response.secondary_clicked() {
-                                    if !self.lib_selected.contains(&index) {
-                                        self.lib_selected.clear();
-                                        self.lib_selected.insert(index);
-                                        self.lib_anchor = Some(index);
-                                    }
-                                    let mut tracks: Vec<usize> = visible_order
-                                        .iter()
-                                        .copied()
-                                        .filter(|t| self.lib_selected.contains(t))
-                                        .collect();
-                                    if tracks.is_empty() {
-                                        tracks.push(index);
-                                    }
-                                    let len = tracks.len();
-                                    let (title, header, single_library_track) = if len == 1 {
-                                        (line.title.clone(), None, true)
-                                    } else {
-                                        let label = format!("Выбрано треков: {len}");
-                                        (label.clone(), Some(label), false)
-                                    };
-                                    let pos = response
-                                        .interact_pointer_pos()
-                                        .unwrap_or(response.rect.left_bottom());
-                                    pending_menu = Some((
-                                        pos,
-                                        ContextMenuKind::LibraryTracks {
-                                            tracks,
-                                            play_start: index,
-                                            title,
-                                            header,
-                                            single_library_track,
-                                        },
-                                    ));
-                                }
                             }
                         }
                     }
-                });
+                }
+                if !prefetch_candidates.is_empty() {
+                    prefetch_candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    let prefetch_paths: Vec<String> = self
+                        .player
+                        .library()
+                        .map(|lib| {
+                            prefetch_candidates
+                                .iter()
+                                .filter_map(|&(_, idx)| {
+                                    lib.tracks
+                                        .get(idx)
+                                        .map(|t| t.path.to_string_lossy().into_owned())
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    self.prefetch_row_covers_batch(ctx, &prefetch_paths);
+                }
+            });
         });
+        self.cached_groups = groups;
         if let Some((pos, kind)) = pending_menu {
             self.open_context_menu(ctx, pos, kind);
         }
@@ -1060,41 +1497,36 @@ impl KaltVoxApp {
         let selected = self.player.selected();
         let mut pending_menu: Option<(egui::Pos2, ContextMenuKind)> = None;
         ui.scope(|ui| {
-            apply_factorio_scroll(ui);
-            egui::ScrollArea::vertical().id_salt("playlist-tab").auto_shrink([false, false]).show(
-                ui,
-                |ui| {
-                    if rows.is_empty() {
-                        ui.label(egui::RichText::new("Choose playlist").color(muted));
+            inertial_scroll_show(ui, "playlist-tab", [false, false], None, |ui| {
+                if rows.is_empty() {
+                    ui.label(egui::RichText::new("Choose playlist").color(muted));
+                }
+                for (index, name, count) in rows {
+                    let resp = list_row(
+                        ui,
+                        &name,
+                        &count.to_string(),
+                        selected == Some(index),
+                        text,
+                        accent,
+                        muted,
+                    );
+                    if resp.clicked() {
+                        self.player.select_playlist(Some(index));
+                        self.center = CenterTab::Chosen;
                     }
-                    for (index, name, count) in rows {
-                        let resp = list_row(
-                            ui,
-                            &name,
-                            &count.to_string(),
-                            selected == Some(index),
-                            text,
-                            accent,
-                            muted,
-                        );
-                        if resp.clicked() {
-                            self.player.select_playlist(Some(index));
-                            self.center = CenterTab::Chosen;
-                        }
-                        if resp.secondary_clicked() {
-                            let pos =
-                                resp.interact_pointer_pos().unwrap_or(resp.rect.left_bottom());
-                            pending_menu = Some((
-                                pos,
-                                ContextMenuKind::PlaylistItem {
-                                    playlist_index: index,
-                                    playlist_name: name,
-                                },
-                            ));
-                        }
+                    if resp.secondary_clicked() {
+                        let pos = resp.interact_pointer_pos().unwrap_or(resp.rect.left_bottom());
+                        pending_menu = Some((
+                            pos,
+                            ContextMenuKind::PlaylistItem {
+                                playlist_index: index,
+                                playlist_name: name,
+                            },
+                        ));
                     }
-                },
-            );
+                }
+            });
         });
         if let Some((pos, kind)) = pending_menu {
             self.open_context_menu(&ctx, pos, kind);
@@ -1113,11 +1545,20 @@ impl KaltVoxApp {
             self.chosen_playlist_id = self.player.selected();
             self.chosen_selected.clear();
             self.chosen_anchor = None;
+            self.playlist_drag = None;
+            reset_scroll_inertia(ctx, "chosen-tracks");
         }
         let len = self.player.sidebar().len();
         self.chosen_selected.retain(|&row| row < len);
         if self.chosen_anchor.is_some_and(|anc| anc >= len) {
             self.chosen_anchor = None;
+        }
+        if let Some(drag) = &self.playlist_drag {
+            if Some(drag.playlist_index) != self.player.selected()
+                || drag.rows.iter().any(|&r| r >= len)
+            {
+                self.playlist_drag = None;
+            }
         }
         if len == 0 {
             ui.label(egui::RichText::new("Choose playlist").color(muted));
@@ -1127,96 +1568,277 @@ impl KaltVoxApp {
         let thumb_size = self.player.config.thumb_size.clamp(20.0, 96.0);
         let row_h = (thumb_size + 8.0).max(40.0);
         let mut pending_menu: Option<(egui::Pos2, ContextMenuKind)> = None;
-        ui.scope(|ui| {
-            apply_factorio_scroll(ui);
-            egui::ScrollArea::vertical()
-                .id_salt("chosen-tracks")
-                .auto_shrink([false, false])
-                .show_rows(ui, row_h, len, |ui, row_range| {
-                    for row in row_range {
-                        let line = {
-                            let Some(lib) = self.player.library() else {
-                                continue;
-                            };
-                            let Some(&track_index) = self.player.sidebar().get(row) else {
-                                continue;
-                            };
-                            let Some(track) = lib.tracks.get(track_index) else {
-                                continue;
-                            };
-                            TrackLine {
-                                title: track.display_title().to_string(),
-                                artist: author_line(&track.artist),
-                                time: clock(track.duration.as_secs_f64()),
-                                path: track.path.to_string_lossy().into_owned(),
-                                playing: playing == Some(track_index),
-                                selected: self.chosen_selected.contains(&row),
-                            }
+        let mut visible_rects: Vec<(usize, Rect)> = Vec::new();
+        let mut start_drag: Option<(usize, String)> = None;
+        let active_drag_rows: HashSet<usize> = self
+            .playlist_drag
+            .as_ref()
+            .map(|d| d.rows.iter().copied().collect())
+            .unwrap_or_default();
+
+        let scroll_vel_y = current_scroll_vel_y(ctx, "chosen-tracks");
+        let scroll_out = ui.scope(|ui| {
+            inertial_scroll_show_rows(ui, "chosen-tracks", row_h, len, |ui, row_range| {
+                if let Some(lib) = self.player.library() {
+                    let visible_paths: Vec<String> = row_range
+                        .clone()
+                        .filter_map(|row| {
+                            let &idx = self.player.sidebar().get(row)?;
+                            lib.tracks.get(idx).map(|t| t.path.to_string_lossy().into_owned())
+                        })
+                        .collect();
+                    let visible_refs: Vec<&std::path::Path> =
+                        visible_paths.iter().map(|s| std::path::Path::new(s.as_str())).collect();
+                    self.player.prefetch_thumbnails(&visible_refs);
+                }
+                for row in row_range.clone() {
+                    let line = {
+                        let Some(lib) = self.player.library() else {
+                            continue;
                         };
-                        let cover = self.row_cover_for_path(ctx, &line.path);
-                        let resp = covered_row(
-                            ui,
-                            &line,
-                            cover.as_ref(),
-                            true,
-                            thumb_size,
-                            text,
-                            accent,
-                            muted,
-                        );
-                        if resp.clicked() {
-                            let (ctrl, shift) = ui.input(|i| {
-                                (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift)
-                            });
-                            if shift {
-                                if !ctrl {
-                                    self.chosen_selected.clear();
-                                }
-                                if let Some(anchor) = self.chosen_anchor.filter(|&a| a < len) {
-                                    for r in anchor.min(row)..=anchor.max(row) {
-                                        self.chosen_selected.insert(r);
-                                    }
-                                } else {
-                                    self.chosen_selected.insert(row);
-                                    self.chosen_anchor = Some(row);
-                                }
-                            } else if ctrl {
-                                if !self.chosen_selected.remove(&row) {
-                                    self.chosen_selected.insert(row);
-                                }
-                                self.chosen_anchor = Some(row);
-                            } else {
-                                self.chosen_selected.clear();
-                                self.chosen_selected.insert(row);
-                                self.chosen_anchor = Some(row);
-                                self.player.play_row(row);
-                            }
+                        let Some(&track_index) = self.player.sidebar().get(row) else {
+                            continue;
+                        };
+                        let Some(track) = lib.tracks.get(track_index) else {
+                            continue;
+                        };
+                        TrackLine {
+                            title: track.display_title().to_string(),
+                            artist: author_line(&track.artist),
+                            time: clock(track.duration.as_secs_f64()),
+                            path: track.path.to_string_lossy().into_owned(),
+                            playing: playing == Some(track_index),
+                            selected: self.chosen_selected.contains(&row),
                         }
-                        if resp.secondary_clicked() {
-                            if !self.chosen_selected.contains(&row) {
+                    };
+                    let cover = self.row_cover_for_path(ctx, &line.path);
+                    let resp = covered_row_draggable(
+                        ui,
+                        &line,
+                        cover.as_ref(),
+                        true,
+                        thumb_size,
+                        text,
+                        accent,
+                        muted,
+                    );
+                    visible_rects.push((row, resp.rect));
+                    if active_drag_rows.contains(&row) {
+                        ui.painter().rect_filled(
+                            resp.rect,
+                            CornerRadius::ZERO,
+                            Color32::from_black_alpha(95),
+                        );
+                    }
+                    if resp.drag_started_by(egui::PointerButton::Primary) {
+                        start_drag = Some((row, line.title.clone()));
+                    }
+                    if resp.clicked() && self.playlist_drag.is_none() {
+                        let (ctrl, shift) = ui.input(|i| {
+                            (i.modifiers.ctrl || i.modifiers.command, i.modifiers.shift)
+                        });
+                        if shift {
+                            if !ctrl {
                                 self.chosen_selected.clear();
+                            }
+                            if let Some(anchor) = self.chosen_anchor.filter(|&a| a < len) {
+                                for r in anchor.min(row)..=anchor.max(row) {
+                                    self.chosen_selected.insert(r);
+                                }
+                            } else {
                                 self.chosen_selected.insert(row);
                                 self.chosen_anchor = Some(row);
                             }
-                            let mut rows: Vec<usize> =
-                                self.chosen_selected.iter().copied().filter(|&r| r < len).collect();
-                            rows.sort_unstable();
-                            if rows.is_empty() {
-                                rows.push(row);
+                        } else if ctrl {
+                            if !self.chosen_selected.remove(&row) {
+                                self.chosen_selected.insert(row);
                             }
-                            let pos =
-                                resp.interact_pointer_pos().unwrap_or(resp.rect.left_bottom());
-                            pending_menu = Some((
-                                pos,
-                                ContextMenuKind::PlaylistTracks {
-                                    rows,
-                                    clicked_row: row,
-                                },
-                            ));
+                            self.chosen_anchor = Some(row);
+                        } else {
+                            self.chosen_selected.clear();
+                            self.chosen_selected.insert(row);
+                            self.chosen_anchor = Some(row);
+                            self.player.play_row(row);
                         }
                     }
-                });
+                    if resp.secondary_clicked() {
+                        if !self.chosen_selected.contains(&row) {
+                            self.chosen_selected.clear();
+                            self.chosen_selected.insert(row);
+                            self.chosen_anchor = Some(row);
+                        }
+                        let mut rows: Vec<usize> =
+                            self.chosen_selected.iter().copied().filter(|&r| r < len).collect();
+                        rows.sort_unstable();
+                        if rows.is_empty() {
+                            rows.push(row);
+                        }
+                        let pos = resp.interact_pointer_pos().unwrap_or(resp.rect.left_bottom());
+                        pending_menu = Some((
+                            pos,
+                            ContextMenuKind::PlaylistTracks {
+                                rows,
+                                clicked_row: row,
+                            },
+                        ));
+                    }
+                }
+                let (above, below) = if scroll_vel_y > 20.0 {
+                    (12usize, 40usize)
+                } else if scroll_vel_y < -20.0 {
+                    (40usize, 12usize)
+                } else {
+                    (24usize, 24usize)
+                };
+                let prefetch_rows: Vec<usize> = if scroll_vel_y >= 0.0 {
+                    (row_range.end..(row_range.end + below).min(len))
+                        .chain((row_range.start.saturating_sub(above)..row_range.start).rev())
+                        .collect()
+                } else {
+                    (row_range.start.saturating_sub(above)..row_range.start)
+                        .rev()
+                        .chain(row_range.end..(row_range.end + below).min(len))
+                        .collect()
+                };
+                let prefetch_paths: Vec<String> = self
+                    .player
+                    .library()
+                    .map(|lib| {
+                        prefetch_rows
+                            .into_iter()
+                            .filter_map(|row| {
+                                let &idx = self.player.sidebar().get(row)?;
+                                lib.tracks.get(idx).map(|t| t.path.to_string_lossy().into_owned())
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.prefetch_row_covers_batch(ctx, &prefetch_paths);
+            })
         });
+        let viewport = scroll_out.inner.inner_rect;
+
+        if let (Some((row, title)), Some(playlist_index)) = (start_drag, self.player.selected()) {
+            if !self.chosen_selected.contains(&row) {
+                self.chosen_selected.clear();
+                self.chosen_selected.insert(row);
+                self.chosen_anchor = Some(row);
+            }
+            let mut rows: Vec<usize> =
+                self.chosen_selected.iter().copied().filter(|&r| r < len).collect();
+            rows.sort_unstable();
+            if rows.is_empty() {
+                rows.push(row);
+            }
+            let label = if rows.len() == 1 {
+                title
+            } else {
+                format!("Переместить треков: {}", rows.len())
+            };
+            self.playlist_drag = Some(PlaylistDrag {
+                playlist_index,
+                rows,
+                label,
+            });
+        }
+
+        if self.playlist_drag.is_some() {
+            ctx.set_cursor_icon(CursorIcon::Grabbing);
+            let pointer_pos =
+                ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()));
+            let mut drop_slot: Option<(usize, f32)> = None;
+            if let Some(pos) = pointer_pos {
+                if viewport.expand(12.0).contains(pos) && !visible_rects.is_empty() {
+                    if let Some(&(first_row, first_rect)) = visible_rects.first() {
+                        if pos.y < first_rect.top() {
+                            drop_slot = Some((first_row, first_rect.top()));
+                        }
+                    }
+                    if drop_slot.is_none() {
+                        for &(row, r) in &visible_rects {
+                            if pos.y >= r.top() && pos.y <= r.bottom() {
+                                if pos.y < r.center().y {
+                                    drop_slot = Some((row, r.top()));
+                                } else {
+                                    drop_slot = Some((row + 1, r.bottom()));
+                                }
+                                break;
+                            }
+                        }
+                    }
+                    if drop_slot.is_none() {
+                        if let Some(&(last_row, last_rect)) = visible_rects.last() {
+                            if pos.y > last_rect.bottom() {
+                                drop_slot = Some((last_row + 1, last_rect.bottom()));
+                            }
+                        }
+                    }
+                }
+
+                if let Some((_, line_y)) = drop_slot {
+                    let y = line_y.clamp(viewport.top() + 1.0, viewport.bottom() - 1.0);
+                    let painter = ui.painter().with_clip_rect(viewport);
+                    painter.line_segment(
+                        [
+                            egui::pos2(viewport.left() + 6.0, y),
+                            egui::pos2(viewport.right() - 6.0, y),
+                        ],
+                        Stroke::new(2.0, AMBER),
+                    );
+                    painter.rect_filled(
+                        Rect::from_center_size(
+                            egui::pos2(viewport.left() + 6.0, y),
+                            Vec2::splat(6.0),
+                        ),
+                        CornerRadius::ZERO,
+                        AMBER,
+                    );
+                    painter.rect_filled(
+                        Rect::from_center_size(
+                            egui::pos2(viewport.right() - 6.0, y),
+                            Vec2::splat(6.0),
+                        ),
+                        CornerRadius::ZERO,
+                        AMBER,
+                    );
+                }
+
+                if let Some(drag) = &self.playlist_drag {
+                    let badge_text = format!("⇅ {}", drag.label);
+                    egui::Area::new(egui::Id::unique("kaltvox-playlist-drag-badge"))
+                        .order(egui::Order::Tooltip)
+                        .interactable(false)
+                        .fixed_pos(pos + Vec2::new(14.0, 14.0))
+                        .constrain(true)
+                        .show(ctx, |ui| {
+                            egui::Frame::new()
+                                .fill(HEADER_BG)
+                                .stroke(Stroke::new(1.0, AMBER))
+                                .corner_radius(CornerRadius::ZERO)
+                                .inner_margin(egui::Margin::symmetric(8, 4))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        egui::RichText::new(badge_text)
+                                            .size(12.0)
+                                            .color(TEXT_PRIMARY),
+                                    );
+                                });
+                        });
+                }
+            }
+
+            if ui.input(|i| !i.pointer.primary_down()) {
+                if let Some(drag) = self.playlist_drag.take() {
+                    if let Some((slot, _)) = drop_slot {
+                        if let Some(new_rows) = self.player.move_sidebar_rows(&drag.rows, slot) {
+                            self.chosen_selected = new_rows.iter().copied().collect();
+                            self.chosen_anchor = new_rows.first().copied();
+                        }
+                    }
+                }
+            }
+        }
+
         if let Some((pos, kind)) = pending_menu {
             self.open_context_menu(ctx, pos, kind);
         }
@@ -1640,73 +2262,68 @@ impl KaltVoxApp {
                 .layout(egui::Layout::top_down(egui::Align::Min)),
         );
         scroll_ui.set_clip_rect(scroll_rect);
-        apply_factorio_scroll(&mut scroll_ui);
-        egui::ScrollArea::vertical().id_salt("settings-scroll").auto_shrink([false, false]).show(
-            &mut scroll_ui,
-            |ui| {
-                ui.label(
-                    egui::RichText::new("Music folder. Playlists are m3u files in that folder.")
-                        .color(TEXT_MUTED),
+        inertial_scroll_show(&mut scroll_ui, "settings-scroll", [false, false], None, |ui| {
+            ui.label(
+                egui::RichText::new("Music folder. Playlists are m3u files in that folder.")
+                    .color(TEXT_MUTED),
+            );
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let width = (ui.available_width() - 90.0).max(80.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.music_draft)
+                        .desired_width(width)
+                        .hint_text("Music folder"),
                 );
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    let width = (ui.available_width() - 90.0).max(80.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.music_draft)
-                            .desired_width(width)
-                            .hint_text("Music folder"),
-                    );
-                    if ui.button("Browse").clicked() {
-                        if let Some(path) =
-                            rfd::FileDialog::new().set_title("Music folder").pick_folder()
-                        {
-                            self.music_draft = path.display().to_string();
-                        }
+                if ui.button("Browse").clicked() {
+                    if let Some(path) =
+                        rfd::FileDialog::new().set_title("Music folder").pick_folder()
+                    {
+                        self.music_draft = path.display().to_string();
                     }
-                });
+                }
+            });
 
-                ui.add_space(12.0);
+            ui.add_space(12.0);
 
-                let cur_size = self.player.config.thumb_size;
-                let (new_size, normalize_size) = factorio_param_slider(
-                    ui,
-                    "thumb-size",
-                    "Размер миниатюры",
-                    cur_size,
-                    20.0..=96.0,
-                    &mut self.thumb_size_draft,
-                    "px",
-                    true,
-                );
-                if let Some(val) = new_size {
-                    self.player.set_thumb_size(val);
-                }
-                if normalize_size {
-                    self.thumb_size_draft =
-                        format!("{}", self.player.config.thumb_size.round() as i32);
-                }
+            let cur_size = self.player.config.thumb_size;
+            let (new_size, normalize_size) = factorio_param_slider(
+                ui,
+                "thumb-size",
+                "Размер миниатюры",
+                cur_size,
+                20.0..=96.0,
+                &mut self.thumb_size_draft,
+                "px",
+                true,
+            );
+            if let Some(val) = new_size {
+                self.player.set_thumb_size(val);
+            }
+            if normalize_size {
+                self.thumb_size_draft = format!("{}", self.player.config.thumb_size.round() as i32);
+            }
 
-                ui.add_space(10.0);
-                let cur_blur = self.player.config.thumb_blur;
-                let (new_blur, normalize_blur) = factorio_param_slider(
-                    ui,
-                    "thumb-blur",
-                    "Размытие миниатюры",
-                    cur_blur,
-                    0.0..=8.0,
-                    &mut self.thumb_blur_draft,
-                    "px",
-                    false,
-                );
-                if let Some(val) = new_blur {
-                    self.player.set_thumb_blur(val);
-                }
-                if normalize_blur {
-                    self.thumb_blur_draft = format_blur(self.player.config.thumb_blur);
-                }
-                ui.add_space(4.0);
-            },
-        );
+            ui.add_space(10.0);
+            let cur_blur = self.player.config.thumb_blur;
+            let (new_blur, normalize_blur) = factorio_param_slider(
+                ui,
+                "thumb-blur",
+                "Размытие миниатюры",
+                cur_blur,
+                0.0..=8.0,
+                &mut self.thumb_blur_draft,
+                "px",
+                false,
+            );
+            if let Some(val) = new_blur {
+                self.player.set_thumb_blur(val);
+            }
+            if normalize_blur {
+                self.thumb_blur_draft = format_blur(self.player.config.thumb_blur);
+            }
+            ui.add_space(4.0);
+        });
 
         let btn_h = bar_rect.height().max(0.0);
         let del_rect = Rect::from_min_size(bar_rect.min, Vec2::new(92.0, btn_h));
@@ -1784,12 +2401,9 @@ impl KaltVoxApp {
     }
 
     fn draw_settings_overlay(&mut self, ctx: &egui::Context, screen: Rect) {
-        if !self.settings_open {
+        if !self.settings_open || self.layout_cache.settings_block.is_none() {
             return;
         }
-        let Some(block) = self.player.config.block("settings").cloned() else {
-            return;
-        };
         let panel_w = (screen.width() * 0.5).clamp(280.0, (screen.width() - 16.0).max(280.0));
         let panel_h = (screen.height() * 0.5).clamp(200.0, (screen.height() - 16.0).max(200.0));
         let panel_rect = Rect::from_center_size(screen.center(), Vec2::new(panel_w, panel_h));
@@ -1818,7 +2432,7 @@ impl KaltVoxApp {
             .movable(false)
             .show(ctx, |ui| {
                 ui.allocate_exact_size(panel_rect.size(), Sense::hover());
-                self.draw_block(ui, &block, panel_rect, screen);
+                self.draw_parsed_block(ui, 0, true, panel_rect, screen);
             });
     }
 
@@ -1955,9 +2569,13 @@ impl KaltVoxApp {
         self.folds_ready = true;
     }
 
-    fn library_groups(&self) -> Option<Vec<ArtistGroup>> {
-        let lib = self.player.library()?;
-        Some(group_library(lib))
+    fn ensure_groups_cache(&mut self) {
+        let gen = self.player.library_generation();
+        if self.cached_groups_gen == gen {
+            return;
+        }
+        self.cached_groups_gen = gen;
+        self.cached_groups = self.player.library().map(group_library).unwrap_or_default();
     }
 
     fn open_context_menu(&mut self, ctx: &egui::Context, pos: egui::Pos2, kind: ContextMenuKind) {
@@ -1994,8 +2612,17 @@ impl KaltVoxApp {
         };
         let item_count = match &kind {
             ContextMenuKind::LibraryTracks {
+                single_library_track: true,
+                tracks,
+                ..
+            } if tracks.len() == 1 => 3.0,
+            ContextMenuKind::LibraryTracks {
                 ..
             } => 2.0,
+            ContextMenuKind::PlaylistTracks {
+                rows,
+                ..
+            } if rows.len() == 1 => 4.0,
             ContextMenuKind::PlaylistTracks {
                 ..
             } => 3.0,
@@ -2057,6 +2684,19 @@ impl KaltVoxApp {
                                     });
                                     close_menu = true;
                                 }
+                                if *single_library_track && tracks.len() == 1 {
+                                    let edit_resp =
+                                        ctx_menu_item(ui, "Редактировать метаданные", false);
+                                    if edit_resp.clicked() {
+                                        if let Some(editor) =
+                                            self.load_metadata_editor(ctx, tracks[0])
+                                        {
+                                            new_modal =
+                                                Some(ModalDialog::EditMetadata(Box::new(editor)));
+                                        }
+                                        close_menu = true;
+                                    }
+                                }
                             }
                             ContextMenuKind::PlaylistTracks {
                                 rows,
@@ -2085,7 +2725,26 @@ impl KaltVoxApp {
                                 if add_resp.hovered() || add_resp.clicked() {
                                     submenu_open = true;
                                 }
-                                sub_track_indices = track_indices;
+                                sub_track_indices = track_indices.clone();
+                                if rows.len() == 1 {
+                                    if let Some(&single_idx) = track_indices.first() {
+                                        let edit_resp =
+                                            ctx_menu_item(ui, "Редактировать метаданные", false);
+                                        if edit_resp.hovered() {
+                                            hover_other_item = true;
+                                        }
+                                        if edit_resp.clicked() {
+                                            if let Some(editor) =
+                                                self.load_metadata_editor(ctx, single_idx)
+                                            {
+                                                new_modal = Some(ModalDialog::EditMetadata(
+                                                    Box::new(editor),
+                                                ));
+                                            }
+                                            close_menu = true;
+                                        }
+                                    }
+                                }
                                 let del_resp = ctx_menu_item(ui, "Удалить из плейлиста", false);
                                 if del_resp.hovered() {
                                     hover_other_item = true;
@@ -2173,12 +2832,12 @@ impl KaltVoxApp {
                                 } else {
                                     let inner_max_h = (max_sub_h - pad * 2.0).max(28.0);
                                     ui.scope(|ui| {
-                                        apply_factorio_scroll(ui);
-                                        egui::ScrollArea::vertical()
-                                            .id_salt("ctx-pl-submenu")
-                                            .max_height(inner_max_h)
-                                            .auto_shrink([false, true])
-                                            .show(ui, |ui| {
+                                        inertial_scroll_show(
+                                            ui,
+                                            "ctx-pl-submenu",
+                                            [false, true],
+                                            Some(inner_max_h),
+                                            |ui| {
                                                 for (pl_idx, pl_name, membership) in playlists {
                                                     if playlist_check_row(
                                                         ui, &pl_name, None, membership,
@@ -2191,7 +2850,8 @@ impl KaltVoxApp {
                                                         );
                                                     }
                                                 }
-                                            });
+                                            },
+                                        );
                                     });
                                 }
                             });
@@ -2282,6 +2942,11 @@ impl KaltVoxApp {
                         let max_h = (screen.height() - 40.0).max(156.0);
                         Vec2::new(dialog_w, raw_h.clamp(156.0, max_h))
                     }
+                    ModalDialog::EditMetadata(_) => {
+                        let dialog_w = 760.0_f32.min((screen.width() - 40.0).max(460.0));
+                        let dialog_h = 540.0_f32.min((screen.height() - 40.0).max(340.0));
+                        Vec2::new(dialog_w, dialog_h)
+                    }
                 };
                 let dialog_rect = Rect::from_center_size(screen.center(), dialog_size);
 
@@ -2324,6 +2989,7 @@ impl KaltVoxApp {
                     ModalDialog::ConfirmDeletePlaylist {
                         ..
                     } => "УДАЛИТЬ ПЛЕЙЛИСТ",
+                    ModalDialog::EditMetadata(_) => "РЕДАКТИРОВАТЬ МЕТАДАННЫЕ",
                 };
                 ui.painter().text(
                     header.left_center() + Vec2::new(10.0, 0.0),
@@ -2385,11 +3051,12 @@ impl KaltVoxApp {
                             if playlists.is_empty() {
                                 ui.label(egui::RichText::new("Нет плейлистов").color(TEXT_MUTED));
                             } else {
-                                apply_factorio_scroll(ui);
-                                egui::ScrollArea::vertical()
-                                    .id_salt("modal-pick-playlist")
-                                    .auto_shrink([false, false])
-                                    .show(ui, |ui| {
+                                inertial_scroll_show(
+                                    ui,
+                                    "modal-pick-playlist",
+                                    [false, false],
+                                    None,
+                                    |ui| {
                                         for (pl_idx, pl_name, count, membership) in playlists {
                                             if playlist_check_row(
                                                 ui,
@@ -2403,7 +3070,8 @@ impl KaltVoxApp {
                                                     .toggle_tracks_in_playlist(pl_idx, &tracks);
                                             }
                                         }
-                                    });
+                                    },
+                                );
                             }
                         });
                         child.add_space(6.0);
@@ -2498,12 +3166,425 @@ impl KaltVoxApp {
                             });
                         }
                     }
+                    Some(ModalDialog::EditMetadata(mut editor)) => {
+                        const BTN_H: f32 = 28.0;
+                        const FOOTER_GAP: f32 = 8.0;
+                        const BOTTOM_INSET: f32 = 1.0;
+
+                        let bounds = child.available_rect_before_wrap();
+                        child.allocate_rect(bounds, Sense::hover());
+
+                        let bar_bottom = (bounds.bottom() - BOTTOM_INSET).max(bounds.top());
+                        let bar_top = (bar_bottom - BTN_H).max(bounds.top());
+                        let bar_rect = Rect::from_min_max(
+                            egui::pos2(bounds.left(), bar_top),
+                            egui::pos2(bounds.right(), bar_bottom),
+                        );
+
+                        let err_h = if editor.error.is_some() {
+                            22.0
+                        } else {
+                            0.0
+                        };
+                        let body_bottom = (bar_rect.top() - FOOTER_GAP - err_h).max(bounds.top());
+                        let body_rect =
+                            Rect::from_min_max(bounds.min, egui::pos2(bounds.right(), body_bottom));
+
+                        let left_w = 216.0_f32.min((body_rect.width() * 0.34).max(160.0));
+                        let col_gap = 16.0;
+                        let left_rect = Rect::from_min_max(
+                            body_rect.min,
+                            egui::pos2(body_rect.left() + left_w, body_rect.bottom()),
+                        );
+                        let right_rect = Rect::from_min_max(
+                            egui::pos2(
+                                (left_rect.right() + col_gap).min(body_rect.right()),
+                                body_rect.top(),
+                            ),
+                            body_rect.max,
+                        );
+
+                        // Left column: cover preview + cover actions + file properties
+                        let mut left_ui = child.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(left_rect)
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                        );
+                        left_ui.set_clip_rect(left_rect);
+                        let side = (left_rect.width() - 8.0).clamp(100.0, 196.0);
+                        let (art, _) =
+                            left_ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
+                        left_ui.painter().rect_filled(art, CornerRadius::ZERO, SLOT_BG);
+                        left_ui.painter().rect_stroke(
+                            art,
+                            CornerRadius::ZERO,
+                            Stroke::new(1.0, BORDER),
+                            egui::StrokeKind::Inside,
+                        );
+                        if let Some(tex) = &editor.cover_preview {
+                            paint_image_cover(left_ui.painter(), art.shrink(1.0), tex);
+                        } else {
+                            left_ui.painter().text(
+                                art.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "Нет обложки",
+                                FontId::proportional(12.0),
+                                TEXT_MUTED,
+                            );
+                        }
+                        left_ui.add_space(8.0);
+                        if left_ui
+                            .add_sized(Vec2::new(side, 26.0), egui::Button::new("Сменить обложку"))
+                            .clicked()
+                        {
+                            if let Some(file) = rfd::FileDialog::new()
+                                .set_title("Выбрать обложку")
+                                .add_filter(
+                                    "Images",
+                                    &["jpg", "jpeg", "png", "gif", "bmp", "tif", "tiff", "webp"],
+                                )
+                                .pick_file()
+                            {
+                                match std::fs::read(&file) {
+                                    Ok(bytes) => {
+                                        if let Some(tex) = decode_cover(ctx, &bytes) {
+                                            editor.cover_preview = Some(tex);
+                                            editor.cover_edit =
+                                                crate::library::CoverEdit::Replace(bytes);
+                                            editor.error = None;
+                                        } else {
+                                            editor.error = Some(
+                                                "Не удалось прочитать изображение.".to_string(),
+                                            );
+                                        }
+                                    }
+                                    Err(err) => {
+                                        editor.error =
+                                            Some(format!("Не удалось открыть файл: {err}"));
+                                    }
+                                }
+                            }
+                        }
+                        left_ui.add_space(4.0);
+                        if left_ui
+                            .add_sized(Vec2::new(side, 26.0), egui::Button::new("Удалить обложку"))
+                            .clicked()
+                        {
+                            editor.cover_preview = None;
+                            editor.cover_edit = crate::library::CoverEdit::Remove;
+                            editor.error = None;
+                        }
+                        left_ui.add_space(10.0);
+                        let file_name = editor
+                            .path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("—")
+                            .to_string();
+                        left_ui
+                            .label(egui::RichText::new(file_name).size(12.0).color(TEXT_PRIMARY))
+                            .on_hover_text(editor.path.display().to_string());
+                        let mut info_lines = vec![
+                            format!("Формат: {}", editor.format_label),
+                            format!("Длительность: {}", clock(editor.duration.as_secs_f64())),
+                            format!("Размер: {}", format_bytes(editor.file_size)),
+                        ];
+                        if let Some(br) = editor.bitrate {
+                            info_lines.push(format!("Битрейт: {br} kbps"));
+                        }
+                        if let Some(sr) = editor.sample_rate {
+                            info_lines.push(format!("Частота: {sr} Hz"));
+                        }
+                        if let Some(ch) = editor.channels {
+                            let label = match ch {
+                                1 => "Mono".to_string(),
+                                2 => "Stereo".to_string(),
+                                n => format!("{n} ch"),
+                            };
+                            info_lines.push(format!("Каналы: {label}"));
+                        }
+                        for info in info_lines {
+                            left_ui.label(egui::RichText::new(info).size(11.0).color(TEXT_MUTED));
+                        }
+
+                        // Right column: EasyTAG-style metadata fields
+                        let mut right_ui = child.new_child(
+                            egui::UiBuilder::new()
+                                .max_rect(right_rect)
+                                .layout(egui::Layout::top_down(egui::Align::Min)),
+                        );
+                        right_ui.set_clip_rect(right_rect);
+                        inertial_scroll_show(
+                            &mut right_ui,
+                            "modal-edit-metadata",
+                            [false, false],
+                            None,
+                            |ui| {
+                                let field_w = (ui.available_width() - 10.0).max(160.0);
+                                tag_field(ui, "Название", &mut editor.meta.title, field_w);
+                                tag_field(ui, "Исполнитель", &mut editor.meta.artist, field_w);
+                                tag_field(
+                                    ui,
+                                    "Исполнитель альбома",
+                                    &mut editor.meta.album_artist,
+                                    field_w,
+                                );
+                                tag_field(ui, "Альбом", &mut editor.meta.album, field_w);
+
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("Год").size(12.0).color(TEXT_MUTED),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut editor.meta.year)
+                                                .desired_width(64.0),
+                                        );
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("Трек")
+                                                .size(12.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut editor.meta.track_number,
+                                                )
+                                                .desired_width(40.0),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new("/")
+                                                    .size(12.0)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut editor.meta.track_total,
+                                                )
+                                                .desired_width(40.0),
+                                            );
+                                        });
+                                    });
+                                    ui.add_space(6.0);
+                                    ui.vertical(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("Диск")
+                                                .size(12.0)
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.horizontal(|ui| {
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut editor.meta.disc_number,
+                                                )
+                                                .desired_width(40.0),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new("/")
+                                                    .size(12.0)
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            ui.add(
+                                                egui::TextEdit::singleline(
+                                                    &mut editor.meta.disc_total,
+                                                )
+                                                .desired_width(40.0),
+                                            );
+                                        });
+                                    });
+                                });
+                                ui.add_space(4.0);
+
+                                tag_field(ui, "Жанр", &mut editor.meta.genre, field_w);
+                                tag_field(ui, "Композитор", &mut editor.meta.composer, field_w);
+                                tag_field(
+                                    ui,
+                                    "Оригинальный исполнитель",
+                                    &mut editor.meta.original_artist,
+                                    field_w,
+                                );
+                                tag_field(
+                                    ui,
+                                    "Авторские права",
+                                    &mut editor.meta.copyright,
+                                    field_w,
+                                );
+                                ui.label(
+                                    egui::RichText::new("Комментарий").size(12.0).color(TEXT_MUTED),
+                                );
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut editor.meta.comment)
+                                        .desired_width(field_w)
+                                        .desired_rows(3),
+                                );
+                                ui.add_space(6.0);
+                            },
+                        );
+
+                        if let Some(err) = &editor.error {
+                            child.painter().text(
+                                egui::pos2(bounds.left(), bar_rect.top() - 12.0),
+                                egui::Align2::LEFT_CENTER,
+                                err,
+                                FontId::proportional(12.0),
+                                DANGER_HOVER,
+                            );
+                        }
+
+                        // Footer action bar (explicit rect so buttons never clip)
+                        let btn_h = bar_rect.height().max(0.0);
+                        let reset_rect = Rect::from_min_size(bar_rect.min, Vec2::new(92.0, btn_h));
+                        let reset_resp = child.interact(
+                            reset_rect,
+                            child.scope_id().with("meta-reset"),
+                            Sense::click(),
+                        );
+                        paint_button_face(child.painter(), reset_rect, &reset_resp);
+                        child.painter().text(
+                            reset_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Сбросить",
+                            FontId::proportional(13.0),
+                            TEXT_PRIMARY,
+                        );
+
+                        let save_rect = Rect::from_min_size(
+                            egui::pos2(bar_rect.right() - 98.0, bar_rect.top()),
+                            Vec2::new(98.0, btn_h),
+                        );
+                        let save_resp = child.interact(
+                            save_rect,
+                            child.scope_id().with("meta-save"),
+                            Sense::click(),
+                        );
+                        let save_fill = if save_resp.hovered() {
+                            AMBER
+                        } else {
+                            ACCENT
+                        };
+                        child.painter().rect_filled(save_rect, CornerRadius::ZERO, save_fill);
+                        child.painter().rect_stroke(
+                            save_rect,
+                            CornerRadius::ZERO,
+                            Stroke::new(1.0, BORDER),
+                            egui::StrokeKind::Inside,
+                        );
+                        child.painter().text(
+                            save_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Сохранить",
+                            FontId::proportional(13.0),
+                            DARK_INK,
+                        );
+
+                        let cancel_rect = Rect::from_min_size(
+                            egui::pos2(save_rect.left() - 8.0 - 88.0, bar_rect.top()),
+                            Vec2::new(88.0, btn_h),
+                        );
+                        let cancel_resp = child.interact(
+                            cancel_rect,
+                            child.scope_id().with("meta-cancel"),
+                            Sense::click(),
+                        );
+                        paint_button_face(child.painter(), cancel_rect, &cancel_resp);
+                        child.painter().text(
+                            cancel_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            "Отмена",
+                            FontId::proportional(13.0),
+                            TEXT_PRIMARY,
+                        );
+
+                        if reset_resp.clicked() {
+                            if let Some(reloaded) =
+                                self.load_metadata_editor(ctx, editor.track_index)
+                            {
+                                *editor = reloaded;
+                            } else {
+                                editor.error =
+                                    Some("Не удалось перечитать метаданные с диска.".to_string());
+                            }
+                        } else if save_resp.clicked() {
+                            match self.player.save_track_metadata(
+                                editor.track_index,
+                                &editor.meta,
+                                &editor.cover_edit,
+                            ) {
+                                Ok(()) => {
+                                    if let Some(track) = self
+                                        .player
+                                        .library()
+                                        .and_then(|lib| lib.tracks.get(editor.track_index))
+                                    {
+                                        self.open_artists.insert(track.artist.clone());
+                                        self.open_albums
+                                            .insert(album_key(&track.artist, &track.album));
+                                    }
+                                    close_modal = true;
+                                }
+                                Err(err) => {
+                                    editor.error = Some(err);
+                                }
+                            }
+                        } else if cancel_resp.clicked() {
+                            close_modal = true;
+                        }
+
+                        if !close_modal {
+                            self.modal = Some(ModalDialog::EditMetadata(editor));
+                        }
+                    }
                     None => {}
                 }
             });
         if close_modal {
             self.modal = None;
         }
+    }
+
+    fn load_metadata_editor(
+        &self,
+        ctx: &egui::Context,
+        track_index: usize,
+    ) -> Option<MetadataEditorState> {
+        let path = self.player.library()?.tracks.get(track_index)?.path.clone();
+        let loaded = match crate::library::read_track_metadata(&path) {
+            Ok(loaded) => loaded,
+            Err(err) => {
+                return Some(MetadataEditorState {
+                    track_index,
+                    path,
+                    meta: crate::library::TrackMetadata::default(),
+                    cover_edit: crate::library::CoverEdit::Keep,
+                    cover_preview: None,
+                    format_label: "—".to_string(),
+                    duration: Duration::ZERO,
+                    bitrate: None,
+                    sample_rate: None,
+                    channels: None,
+                    file_size: 0,
+                    error: Some(err),
+                });
+            }
+        };
+        let cover_preview = loaded.embedded_cover.as_deref().and_then(|b| decode_cover(ctx, b));
+        Some(MetadataEditorState {
+            track_index,
+            path,
+            meta: loaded.meta,
+            cover_edit: crate::library::CoverEdit::Keep,
+            cover_preview,
+            format_label: loaded.format_label,
+            duration: loaded.duration,
+            bitrate: loaded.bitrate,
+            sample_rate: loaded.sample_rate,
+            channels: loaded.channels,
+            file_size: loaded.file_size,
+            error: None,
+        })
     }
 
     fn track_line(&self, index: usize, playing: Option<usize>) -> Option<TrackLine> {
@@ -2543,8 +3624,13 @@ impl KaltVoxApp {
                 return Some(tex.clone());
             }
             let file = std::path::Path::new(path);
-            let crate::store::ThumbState::Ready(bytes) = self.player.thumbnail(file) else {
-                return None;
+            let bytes = match self.player.thumbnail(file) {
+                CachedThumb::Ready(_, bytes) => bytes,
+                CachedThumb::Pending => {
+                    self.player.request_thumb(file);
+                    return None;
+                }
+                CachedThumb::Missing => return None,
             };
             let Some(tex) = decode_cover(ctx, &bytes) else {
                 self.cover_hashes.insert(path.to_string(), None);
@@ -2554,18 +3640,17 @@ impl KaltVoxApp {
             return Some(tex);
         }
         let file = std::path::Path::new(path);
-        let bytes = match self.player.thumbnail(file) {
-            crate::store::ThumbState::Ready(bytes) => bytes,
-            crate::store::ThumbState::Missing => {
+        let (hash, bytes) = match self.player.thumbnail(file) {
+            CachedThumb::Ready(h, bytes) => (h, bytes),
+            CachedThumb::Missing => {
                 self.cover_hashes.insert(path.to_string(), None);
                 return None;
             }
-            crate::store::ThumbState::Pending => {
+            CachedThumb::Pending => {
                 self.player.request_thumb(file);
                 return None;
             }
         };
-        let hash = crate::library::bytes_fingerprint(&bytes);
         if let Some(texture) = self.full_textures.get(&hash) {
             self.cover_hashes.insert(path.to_string(), Some(hash));
             return Some(texture.clone());
@@ -2579,59 +3664,107 @@ impl KaltVoxApp {
         Some(texture)
     }
 
-    fn row_cover_for_path(
-        &mut self,
-        ctx: &egui::Context,
-        path: &str,
-    ) -> Option<egui::TextureHandle> {
+    fn ensure_row_tex_key(&mut self, ctx: &egui::Context) -> (u32, f32) {
         let ppp = ctx.pixels_per_point().clamp(1.0, 4.0);
         let target_px = (self.player.config.thumb_size * ppp).round().clamp(16.0, 256.0) as u32;
         let blur_key = (self.player.config.thumb_blur * 100.0).round() as u32;
         if self.row_tex_key != (target_px, blur_key) {
             self.row_textures.clear();
+            self.row_decode_inflight.clear();
+            self.row_decode_failed.clear();
+            self.row_decode_worker.bump_gen();
             self.row_tex_key = (target_px, blur_key);
         }
-        let sigma_px = self.player.config.thumb_blur * ppp;
-        if let Some(cached) = self.cover_hashes.get(path) {
-            let hash = (*cached)?;
+        (target_px, self.player.config.thumb_blur * ppp)
+    }
+
+    fn row_cover_for_path(
+        &mut self,
+        ctx: &egui::Context,
+        path: &str,
+    ) -> Option<egui::TextureHandle> {
+        self.request_row_cover(ctx, path, true)
+    }
+
+    fn prefetch_row_covers_batch(&mut self, ctx: &egui::Context, paths: &[String]) {
+        if paths.is_empty() {
+            return;
+        }
+        let path_refs: Vec<&std::path::Path> =
+            paths.iter().map(|s| std::path::Path::new(s.as_str())).collect();
+        self.player.prefetch_thumbnails(&path_refs);
+        for path in paths {
+            let _ = self.request_row_cover(ctx, path, false);
+        }
+    }
+
+    fn request_row_cover(
+        &mut self,
+        ctx: &egui::Context,
+        path: &str,
+        visible: bool,
+    ) -> Option<egui::TextureHandle> {
+        let (target_px, sigma_px) = self.ensure_row_tex_key(ctx);
+        if let Some(cached) = self.cover_hashes.get(path).copied() {
+            let Some(hash) = cached else {
+                return None;
+            };
             if let Some(tex) = self.row_textures.get(&hash) {
                 return Some(tex.clone());
             }
-            let file = std::path::Path::new(path);
-            let crate::store::ThumbState::Ready(bytes) = self.player.thumbnail(file) else {
+            if self.row_decode_failed.contains(&hash) {
                 return None;
-            };
-            let Some(tex) = decode_row_cover(ctx, &bytes, target_px, sigma_px) else {
-                self.cover_hashes.insert(path.to_string(), None);
+            }
+            if self.row_decode_inflight.contains(&hash) {
+                if visible {
+                    self.row_decode_worker.promote(hash);
+                }
                 return None;
-            };
-            self.row_textures.insert(hash, tex.clone());
-            return Some(tex);
+            }
         }
         let file = std::path::Path::new(path);
-        let bytes = match self.player.thumbnail(file) {
-            crate::store::ThumbState::Ready(bytes) => bytes,
-            crate::store::ThumbState::Missing => {
+        let (hash, bytes) = match self.player.thumbnail(file) {
+            CachedThumb::Ready(hash, bytes) => {
+                self.cover_hashes.insert(path.to_string(), Some(hash));
+                if let Some(tex) = self.row_textures.get(&hash) {
+                    return Some(tex.clone());
+                }
+                if self.row_decode_failed.contains(&hash) {
+                    return None;
+                }
+                if self.row_decode_inflight.contains(&hash) {
+                    if visible {
+                        self.row_decode_worker.promote(hash);
+                    }
+                    return None;
+                }
+                (hash, bytes)
+            }
+            CachedThumb::Missing => {
                 self.cover_hashes.insert(path.to_string(), None);
                 return None;
             }
-            crate::store::ThumbState::Pending => {
-                self.player.request_thumb(file);
+            CachedThumb::Pending => {
+                if visible {
+                    self.player.request_thumb(file);
+                }
                 return None;
             }
         };
-        let hash = crate::library::bytes_fingerprint(&bytes);
-        if let Some(tex) = self.row_textures.get(&hash) {
-            self.cover_hashes.insert(path.to_string(), Some(hash));
-            return Some(tex.clone());
+        let gen = self.row_decode_worker.current_gen();
+        if self.row_decode_worker.enqueue(
+            RowDecodeJob {
+                hash,
+                gen,
+                target_px,
+                sigma_px,
+                bytes,
+            },
+            visible,
+        ) {
+            self.row_decode_inflight.insert(hash);
         }
-        let Some(tex) = decode_row_cover(ctx, &bytes, target_px, sigma_px) else {
-            self.cover_hashes.insert(path.to_string(), None);
-            return None;
-        };
-        self.row_textures.insert(hash, tex.clone());
-        self.cover_hashes.insert(path.to_string(), Some(hash));
-        Some(tex)
+        None
     }
 }
 
@@ -2645,7 +3778,7 @@ struct TrackLine {
 }
 
 struct AlbumGroup {
-    name: String,
+    key: String,
     label: String,
     tracks: Vec<usize>,
 }
@@ -2658,30 +3791,37 @@ struct ArtistGroup {
 
 fn group_library(lib: &Library) -> Vec<ArtistGroup> {
     let mut artists: Vec<ArtistGroup> = Vec::new();
+    let mut artist_idx: HashMap<&str, usize> = HashMap::new();
+    let mut album_idx: HashMap<(&str, &str), usize> = HashMap::new();
     for (index, track) in lib.tracks.iter().enumerate() {
-        let artist = artists.iter_mut().find(|group| group.artist == track.artist);
-        let artist = if let Some(group) = artist {
-            group
-        } else {
-            artists.push(ArtistGroup {
-                label: author_line(&track.artist),
-                artist: track.artist.clone(),
-                albums: Vec::new(),
-            });
-            artists.last_mut().unwrap()
+        let a_pos = match artist_idx.get(track.artist.as_str()).copied() {
+            Some(pos) => pos,
+            None => {
+                let pos = artists.len();
+                artists.push(ArtistGroup {
+                    label: author_line(&track.artist),
+                    artist: track.artist.clone(),
+                    albums: Vec::new(),
+                });
+                artist_idx.insert(track.artist.as_str(), pos);
+                pos
+            }
         };
-        if let Some(album) = artist.albums.iter_mut().find(|album| album.name == track.album) {
-            album.tracks.push(index);
+        let pair = (track.artist.as_str(), track.album.as_str());
+        if let Some(&al_pos) = album_idx.get(&pair) {
+            artists[a_pos].albums[al_pos].tracks.push(index);
         } else {
-            artist.albums.push(AlbumGroup {
+            let al_pos = artists[a_pos].albums.len();
+            artists[a_pos].albums.push(AlbumGroup {
+                key: album_key(&track.artist, &track.album),
                 label: if track.album.is_empty() {
                     "Без альбома".into()
                 } else {
                     track.album.clone()
                 },
-                name: track.album.clone(),
                 tracks: vec![index],
             });
+            album_idx.insert(pair, al_pos);
         }
     }
     artists.sort_by(|a, b| a.label.to_lowercase().cmp(&b.label.to_lowercase()));
@@ -2775,6 +3915,7 @@ fn disclosure(
     response
 }
 
+#[allow(dead_code)]
 fn covered_row(
     ui: &mut egui::Ui,
     line: &TrackLine,
@@ -2806,6 +3947,55 @@ fn covered_row(
         muted,
     );
     response
+}
+
+fn covered_row_draggable(
+    ui: &mut egui::Ui,
+    line: &TrackLine,
+    cover: Option<&egui::TextureHandle>,
+    show_author: bool,
+    thumb_size: f32,
+    text: Color32,
+    accent: Color32,
+    muted: Color32,
+) -> egui::Response {
+    let min_h = if show_author {
+        40.0
+    } else {
+        28.0
+    };
+    let height = (thumb_size + 8.0).max(min_h);
+    let (rect, response) =
+        ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::click_and_drag());
+    paint_covered_row(
+        ui,
+        rect,
+        &response,
+        line,
+        cover,
+        show_author,
+        thumb_size,
+        text,
+        accent,
+        muted,
+    );
+    response
+}
+
+fn tag_field(ui: &mut egui::Ui, label: &str, value: &mut String, width: f32) {
+    ui.label(egui::RichText::new(label).size(12.0).color(TEXT_MUTED));
+    ui.add(egui::TextEdit::singleline(value).desired_width(width));
+    ui.add_space(4.0);
+}
+
+fn format_bytes(bytes: u64) -> String {
+    if bytes >= 1024 * 1024 {
+        format!("{:.2} МБ", bytes as f64 / (1024.0 * 1024.0))
+    } else if bytes >= 1024 {
+        format!("{:.1} КБ", bytes as f64 / 1024.0)
+    } else {
+        format!("{bytes} Б")
+    }
 }
 
 fn paint_covered_row(
@@ -3068,6 +4258,241 @@ fn playlist_check_row(
         );
     }
     response
+}
+
+#[derive(Clone, Copy, Default)]
+struct WheelInertia {
+    vel_y: f32,
+    outer_rect: Option<Rect>,
+    offset_y: f32,
+    max_offset_y: f32,
+    last_time: f64,
+}
+
+impl WheelInertia {
+    fn step(&mut self, inertial_offset_pt: f32, direct_offset_pt: f32, dt: f32) -> f32 {
+        let dt = dt.clamp(0.0, 0.05);
+        if direct_offset_pt != 0.0 {
+            self.vel_y = 0.0;
+            return direct_offset_pt;
+        }
+        if inertial_offset_pt != 0.0 {
+            if self.vel_y != 0.0 && self.vel_y.signum() != inertial_offset_pt.signum() {
+                self.vel_y = 0.0;
+            }
+            self.vel_y = (self.vel_y + inertial_offset_pt / SCROLL_INERTIA_DECAY)
+                .clamp(-SCROLL_MAX_VEL, SCROLL_MAX_VEL);
+        }
+        if self.vel_y == 0.0 {
+            return 0.0;
+        }
+        let remaining = self.vel_y.abs() * SCROLL_INERTIA_DECAY;
+        if remaining < SCROLL_STOP_DISTANCE || !remaining.is_finite() {
+            let final_step = if remaining.is_finite() {
+                self.vel_y * SCROLL_INERTIA_DECAY
+            } else {
+                0.0
+            };
+            self.vel_y = 0.0;
+            return final_step;
+        }
+        let new_vel = self.vel_y * (-dt / SCROLL_INERTIA_DECAY).exp();
+        let step = SCROLL_INERTIA_DECAY * (self.vel_y - new_vel);
+        self.vel_y = new_vel;
+        step
+    }
+}
+
+fn wheel_inertia_id(salt: &str) -> egui::Id {
+    egui::Id::unique(("kaltvox-wheel-inertia", salt))
+}
+
+fn current_scroll_vel_y(ctx: &egui::Context, salt: &str) -> f32 {
+    ctx.data(|d| d.get_temp::<WheelInertia>(wheel_inertia_id(salt))).map(|s| s.vel_y).unwrap_or(0.0)
+}
+
+fn reset_scroll_inertia(ctx: &egui::Context, salt: &str) {
+    let id = wheel_inertia_id(salt);
+    ctx.data_mut(|d| {
+        if let Some(mut state) = d.get_temp::<WheelInertia>(id) {
+            state.vel_y = 0.0;
+            d.insert_temp(id, state);
+        }
+    });
+}
+
+fn read_wheel_offset_y(ui: &egui::Ui, hover_rect: Rect, viewport_h: f32) -> (f32, f32) {
+    if !ui.is_enabled() || !ui.rect_contains_pointer(hover_rect) || ui.ctx().dragged_id().is_some()
+    {
+        return (0.0, 0.0);
+    }
+    let pass = ui.ctx().cumulative_pass_nr();
+    let consumed_id = egui::Id::unique("kaltvox-wheel-consumed-pass");
+    if ui.ctx().data(|d| d.get_temp::<u64>(consumed_id)) == Some(pass) {
+        return (0.0, 0.0);
+    }
+    let input_options = ui.ctx().options(|o| o.input_options);
+    let (inertial, direct) = ui.input(|i| {
+        let mut inertial = 0.0f32;
+        let mut direct = 0.0f32;
+        for event in &i.events {
+            let egui::Event::MouseWheel {
+                unit,
+                delta,
+                phase,
+                source,
+                modifiers,
+            } = event
+            else {
+                continue;
+            };
+            if modifiers.matches_any(input_options.zoom_modifier)
+                || matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel)
+            {
+                continue;
+            }
+            let pts = match unit {
+                egui::MouseWheelUnit::Point => *delta,
+                egui::MouseWheelUnit::Line => *delta * input_options.line_scroll_speed,
+                egui::MouseWheelUnit::Page => *delta * viewport_h,
+            };
+            let raw_y = if pts.y != 0.0 {
+                pts.y
+            } else {
+                pts.x
+            };
+            let off = -raw_y * SCROLL_SENSITIVITY;
+            if matches!(source, egui::MouseWheelSource::Momentum) {
+                direct += off;
+            } else {
+                inertial += off;
+            }
+        }
+        (inertial, direct)
+    });
+    if inertial != 0.0 || direct != 0.0 {
+        ui.ctx().data_mut(|d| d.insert_temp(consumed_id, pass));
+        ui.ctx().input_mut(|i| i.smooth_scroll_delta = Vec2::ZERO);
+    }
+    (inertial, direct)
+}
+
+fn prepare_inertial_scroll(
+    ui: &egui::Ui,
+    salt: &str,
+    max_height: Option<f32>,
+) -> (WheelInertia, f32, f32) {
+    let id = wheel_inertia_id(salt);
+    let mut inertia = ui.ctx().data(|d| d.get_temp::<WheelInertia>(id)).unwrap_or_default();
+    let (now, dt) = ui.input(|i| (i.time, i.stable_dt));
+    if inertia.last_time > 0.0 && (now - inertia.last_time) > 0.15 {
+        inertia.vel_y = 0.0;
+    }
+    inertia.last_time = now;
+    let hover_rect = inertia.outer_rect.unwrap_or_else(|| {
+        let mut r = ui.available_rect_before_wrap();
+        if let Some(mh) = max_height {
+            r.set_height(r.height().min(mh));
+        }
+        r
+    });
+    let (inertial_pt, direct_pt) =
+        read_wheel_offset_y(ui, hover_rect, hover_rect.height().max(100.0));
+    if ui.ctx().dragged_id().is_some() {
+        inertia.vel_y = 0.0;
+    }
+    let prev_offset = inertia.offset_y;
+    let step_y = inertia.step(inertial_pt, direct_pt, dt);
+    (inertia, prev_offset, step_y)
+}
+
+fn finish_inertial_scroll<R>(
+    ui: &egui::Ui,
+    salt: &str,
+    mut inertia: WheelInertia,
+    prev_offset: f32,
+    step_y: f32,
+    out: &egui::scroll_area::ScrollAreaOutput<R>,
+) {
+    let actual_offset = out.state.clamped_offset().y;
+    let max_offset = (out.content_size.y - out.inner_rect.height()).max(0.0);
+    let expected = (prev_offset + step_y).clamp(0.0, max_offset);
+    if (actual_offset - expected).abs() > 2.5 {
+        inertia.vel_y = 0.0;
+    }
+    if max_offset <= 0.0
+        || (actual_offset <= 0.0 && inertia.vel_y < 0.0)
+        || (actual_offset >= max_offset && inertia.vel_y > 0.0)
+    {
+        inertia.vel_y = 0.0;
+    }
+    inertia.offset_y = actual_offset;
+    inertia.max_offset_y = max_offset;
+    inertia.outer_rect = Some(Rect::from_min_max(
+        out.inner_rect.min,
+        egui::pos2(out.inner_rect.right() + 18.0, out.inner_rect.bottom()),
+    ));
+    if inertia.vel_y.abs() > 0.01 {
+        ui.ctx().request_repaint();
+    }
+    ui.ctx().data_mut(|d| d.insert_temp(wheel_inertia_id(salt), inertia));
+}
+
+fn inertial_scroll_show<R>(
+    ui: &mut egui::Ui,
+    salt: &str,
+    auto_shrink: [bool; 2],
+    max_height: Option<f32>,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    apply_factorio_scroll(ui);
+    let (inertia, prev_offset, step_y) = prepare_inertial_scroll(ui, salt, max_height);
+    let mut area = egui::ScrollArea::vertical()
+        .id_salt(salt)
+        .auto_shrink(auto_shrink)
+        .wheel_scroll_multiplier(Vec2::ZERO)
+        .animated(false);
+    if let Some(mh) = max_height {
+        area = area.max_height(mh);
+    }
+    let out = area.show(ui, |ui| {
+        if step_y.abs() > 0.001 {
+            ui.scroll_with_delta_animation(
+                Vec2::new(0.0, -step_y),
+                egui::style::ScrollAnimation::none(),
+            );
+        }
+        add_contents(ui)
+    });
+    finish_inertial_scroll(ui, salt, inertia, prev_offset, step_y, &out);
+    out
+}
+
+fn inertial_scroll_show_rows<R>(
+    ui: &mut egui::Ui,
+    salt: &str,
+    row_height: f32,
+    total_rows: usize,
+    mut add_contents: impl FnMut(&mut egui::Ui, std::ops::Range<usize>) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    apply_factorio_scroll(ui);
+    let (inertia, prev_offset, step_y) = prepare_inertial_scroll(ui, salt, None);
+    let out = egui::ScrollArea::vertical()
+        .id_salt(salt)
+        .auto_shrink([false, false])
+        .wheel_scroll_multiplier(Vec2::ZERO)
+        .animated(false)
+        .show_rows(ui, row_height, total_rows, |ui, row_range| {
+            if step_y.abs() > 0.001 {
+                ui.scroll_with_delta_animation(
+                    Vec2::new(0.0, -step_y),
+                    egui::style::ScrollAnimation::none(),
+                );
+            }
+            add_contents(ui, row_range)
+        });
+    finish_inertial_scroll(ui, salt, inertia, prev_offset, step_y, &out);
+    out
 }
 
 fn apply_factorio_scroll(ui: &mut egui::Ui) {
@@ -3731,19 +5156,6 @@ fn resample_and_blur_cover(
     }
 }
 
-fn decode_row_cover(
-    ctx: &egui::Context,
-    bytes: &[u8],
-    target_px: u32,
-    sigma_px: f32,
-) -> Option<egui::TextureHandle> {
-    let image = image::load_from_memory(bytes).ok()?;
-    let rgba = resample_and_blur_cover(&image, target_px, sigma_px);
-    let size = [rgba.width() as usize, rgba.height() as usize];
-    let color = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-    Some(ctx.load_texture("kaltvox-row-cover", color, egui::TextureOptions::LINEAR))
-}
-
 fn decode_cover(ctx: &egui::Context, bytes: &[u8]) -> Option<egui::TextureHandle> {
     let image = image::load_from_memory(bytes).ok()?;
     let rgba = image.to_rgba8();
@@ -3839,5 +5251,31 @@ mod tests {
             assert!(layout.bar_rect.right() <= tight.right());
             assert!(layout.bar_rect.bottom() <= tight.bottom());
         }
+    }
+
+    #[test]
+    fn wheel_inertia_doubles_sensitivity_decays_and_reverses() {
+        let impulse = 40.0 * SCROLL_SENSITIVITY; // 1 line notch * 2.0 = 80.0 pt
+        for &dt in &[1.0 / 60.0, 1.0 / 144.0] {
+            let mut state = WheelInertia::default();
+            let mut total = state.step(impulse, 0.0, dt);
+            let mut prev_vel = state.vel_y;
+            let mut frames = 1usize;
+            while state.vel_y != 0.0 && frames < 1000 {
+                let s = state.step(0.0, 0.0, dt);
+                total += s;
+                assert!(state.vel_y <= prev_vel, "velocity must decay monotonically");
+                prev_vel = state.vel_y;
+                frames += 1;
+            }
+            assert!((total - impulse).abs() < 0.1, "dt={dt}: total={total}, expected={impulse}");
+            assert!(frames > 10, "dt={dt}: expected inertial tail, got {frames} frames");
+        }
+
+        let mut rev = WheelInertia::default();
+        let _ = rev.step(impulse, 0.0, 1.0 / 60.0);
+        assert!(rev.vel_y > 0.0);
+        let _ = rev.step(-impulse, 0.0, 1.0 / 60.0);
+        assert!(rev.vel_y < 0.0, "opposite impulse must reverse immediately");
     }
 }

@@ -21,15 +21,17 @@
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
 
-use lofty::config::ParseOptions;
-use lofty::file::{AudioFile, TaggedFileExt};
-use lofty::picture::PictureType;
+use lofty::config::{ParseOptions, ParsingMode, WriteOptions};
+use lofty::file::{AudioFile, FileType, TaggedFileExt};
+use lofty::picture::{MimeType, Picture, PictureType};
 use lofty::probe::Probe;
-use lofty::tag::Accessor;
+use lofty::tag::items::Timestamp;
+use lofty::tag::{Accessor, ItemKey, Tag};
 
 const AUDIO_EXT: &[&str] =
     &["mp3", "flac", "ogg", "opus", "wav", "m4a", "aac", "aiff", "aif", "wv"];
@@ -142,7 +144,7 @@ pub(crate) fn read_track(path: PathBuf) -> Track {
         channels: None,
     };
     if let Ok(tagged) = Probe::open(&track.path)
-        .and_then(|probe| probe.options(ParseOptions::new().read_cover_art(false)).read())
+        .and_then(|probe| probe.options(probe_options(&track.path).read_cover_art(false)).read())
     {
         let props = tagged.properties();
         track.duration = props.duration();
@@ -258,6 +260,278 @@ pub fn thumbnail_jpeg(path: &Path) -> Option<Vec<u8>> {
     CoverCache::new(None).thumbnail_jpeg(path)
 }
 
+pub fn encode_thumbnail_jpeg(bytes: &[u8]) -> Option<Vec<u8>> {
+    decode_and_encode_thumb(bytes)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TrackMetadata {
+    pub title: String,
+    pub artist: String,
+    pub album_artist: String,
+    pub album: String,
+    pub year: String,
+    pub track_number: String,
+    pub track_total: String,
+    pub disc_number: String,
+    pub disc_total: String,
+    pub genre: String,
+    pub comment: String,
+    pub composer: String,
+    pub original_artist: String,
+    pub copyright: String,
+}
+
+#[derive(Clone, Debug)]
+pub enum CoverEdit {
+    Keep,
+    Replace(Vec<u8>),
+    Remove,
+}
+
+#[derive(Clone, Debug)]
+pub struct LoadedTrackMetadata {
+    pub meta: TrackMetadata,
+    pub embedded_cover: Option<Vec<u8>>,
+    pub format_label: String,
+    pub duration: Duration,
+    pub bitrate: Option<u32>,
+    pub sample_rate: Option<u32>,
+    pub channels: Option<u8>,
+    pub file_size: u64,
+}
+
+pub fn file_stamp(path: &Path) -> Result<FileStamp, String> {
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("Не удалось прочитать файл {}: {e}", path.display()))?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|time| time.as_nanos() as i64)
+        .unwrap_or(0);
+    Ok(FileStamp {
+        path: path.to_path_buf(),
+        size: meta.len(),
+        mtime_ns,
+    })
+}
+
+fn format_file_type(file_type: FileType, path: &Path) -> String {
+    match file_type {
+        FileType::Mpeg => "MP3".to_string(),
+        FileType::Flac => "FLAC".to_string(),
+        FileType::Mp4 => "M4A / MP4".to_string(),
+        FileType::Vorbis => "OGG Vorbis".to_string(),
+        FileType::Opus => "Opus".to_string(),
+        FileType::Wav => "WAV".to_string(),
+        FileType::Aiff => "AIFF".to_string(),
+        FileType::WavPack => "WavPack".to_string(),
+        FileType::Aac => "AAC".to_string(),
+        _ => path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_uppercase())
+            .unwrap_or_else(|| "Audio".to_string()),
+    }
+}
+
+pub fn read_track_metadata(path: &Path) -> Result<LoadedTrackMetadata, String> {
+    let file_size = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let tagged = Probe::open(path)
+        .map_err(|e| format!("Не удалось открыть файл: {e}"))?
+        .options(probe_options(path))
+        .read()
+        .map_err(|e| format!("Не удалось прочитать теги: {e}"))?;
+    let props = tagged.properties();
+    let format_label = format_file_type(tagged.file_type(), path);
+    let mut meta = TrackMetadata::default();
+    let mut embedded_cover = None;
+    if let Some(tag) = tagged.primary_tag().or_else(|| tagged.first_tag()) {
+        meta.title = tag.title().map(|v| v.to_string()).unwrap_or_default();
+        meta.artist = tag.artist().map(|v| v.to_string()).unwrap_or_default();
+        meta.album_artist = tag.get_string(ItemKey::AlbumArtist).unwrap_or("").to_string();
+        meta.album = tag.album().map(|v| v.to_string()).unwrap_or_default();
+        meta.year = tag.date().map(|d| d.year.to_string()).unwrap_or_default();
+        meta.track_number = tag.track().map(|v| v.to_string()).unwrap_or_default();
+        meta.track_total = tag.track_total().map(|v| v.to_string()).unwrap_or_default();
+        meta.disc_number = tag.disk().map(|v| v.to_string()).unwrap_or_default();
+        meta.disc_total = tag.disk_total().map(|v| v.to_string()).unwrap_or_default();
+        meta.genre = tag.genre().map(|v| v.to_string()).unwrap_or_default();
+        meta.comment = tag.comment().map(|v| v.to_string()).unwrap_or_default();
+        meta.composer = tag.get_string(ItemKey::Composer).unwrap_or("").to_string();
+        meta.original_artist = tag.get_string(ItemKey::OriginalArtist).unwrap_or("").to_string();
+        meta.copyright = tag.get_string(ItemKey::CopyrightMessage).unwrap_or("").to_string();
+
+        let pics = tag.pictures();
+        let chosen = pics
+            .iter()
+            .find(|p| p.pic_type() == PictureType::CoverFront && !p.data().is_empty())
+            .or_else(|| pics.iter().find(|p| !p.data().is_empty()));
+        embedded_cover = chosen.map(|p| p.data().to_vec());
+    }
+    Ok(LoadedTrackMetadata {
+        meta,
+        embedded_cover,
+        format_label,
+        duration: props.duration(),
+        bitrate: props.audio_bitrate(),
+        sample_rate: props.sample_rate(),
+        channels: props.channels(),
+        file_size,
+    })
+}
+
+fn parse_optional_u16(raw: &str, label: &str) -> Result<Option<u16>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let value =
+        trimmed.parse::<u16>().map_err(|_| format!("Поле «{label}» должно быть целым числом."))?;
+    Ok(Some(value))
+}
+
+fn parse_optional_u32(raw: &str, label: &str) -> Result<Option<u32>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let value =
+        trimmed.parse::<u32>().map_err(|_| format!("Поле «{label}» должно быть целым числом."))?;
+    Ok(Some(value))
+}
+
+fn set_or_remove_text(tag: &mut Tag, key: ItemKey, raw: &str) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        tag.remove_key(key);
+    } else {
+        tag.insert_text(key, trimmed.to_string());
+    }
+}
+
+fn prepare_cover_picture(raw_bytes: &[u8]) -> Result<Picture, String> {
+    let decoded = image::load_from_memory(raw_bytes)
+        .map_err(|e| format!("Не удалось декодировать изображение обложки: {e}"))?;
+    let detected = match raw_bytes {
+        [0xFF, 0xD8, ..] => Some(MimeType::Jpeg),
+        [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, ..] => Some(MimeType::Png),
+        [b'G', b'I', b'F', 0x38, 0x37 | 0x39, b'a', ..] => Some(MimeType::Gif),
+        [b'B', b'M', ..] => Some(MimeType::Bmp),
+        [b'I', b'I', 0x2A, 0x00, ..] | [b'M', b'M', 0x00, 0x2A, ..] => Some(MimeType::Tiff),
+        _ => None,
+    };
+    let (data, mime) = if let Some(mime) = detected {
+        (raw_bytes.to_vec(), mime)
+    } else {
+        let rgb = decoded.to_rgb8();
+        let mut out = Vec::new();
+        let mut enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 90);
+        enc.encode(rgb.as_raw(), rgb.width(), rgb.height(), image::ExtendedColorType::Rgb8)
+            .map_err(|e| format!("Не удалось конвертировать обложку в JPEG: {e}"))?;
+        (out, MimeType::Jpeg)
+    };
+    Ok(Picture::unchecked(data).pic_type(PictureType::CoverFront).mime_type(mime).build())
+}
+
+pub fn write_track_metadata(
+    path: &Path,
+    meta: &TrackMetadata,
+    cover: &CoverEdit,
+) -> Result<Track, String> {
+    let year = parse_optional_u16(&meta.year, "Год")?;
+    let track_number = parse_optional_u32(&meta.track_number, "Номер трека")?;
+    let track_total = parse_optional_u32(&meta.track_total, "Всего треков")?;
+    let disc_number = parse_optional_u32(&meta.disc_number, "Номер диска")?;
+    let disc_total = parse_optional_u32(&meta.disc_total, "Всего дисков")?;
+
+    let prepared_picture = match cover {
+        CoverEdit::Replace(bytes) => Some(prepare_cover_picture(bytes)?),
+        CoverEdit::Keep | CoverEdit::Remove => None,
+    };
+
+    let mut tagged = Probe::open(path)
+        .map_err(|e| format!("Не удалось открыть файл: {e}"))?
+        .options(probe_options(path))
+        .read()
+        .map_err(|e| format!("Не удалось прочитать теги: {e}"))?;
+
+    if tagged.primary_tag_mut().is_none() {
+        let tag_type = tagged.primary_tag_type();
+        tagged.insert_tag(Tag::new(tag_type));
+    }
+    let tag = tagged
+        .primary_tag_mut()
+        .ok_or_else(|| "Формат файла не поддерживает редактирование тегов.".to_string())?;
+
+    set_or_remove_text(tag, ItemKey::TrackTitle, &meta.title);
+    set_or_remove_text(tag, ItemKey::TrackArtist, &meta.artist);
+    set_or_remove_text(tag, ItemKey::AlbumArtist, &meta.album_artist);
+    set_or_remove_text(tag, ItemKey::AlbumTitle, &meta.album);
+    set_or_remove_text(tag, ItemKey::Genre, &meta.genre);
+    set_or_remove_text(tag, ItemKey::Comment, &meta.comment);
+    set_or_remove_text(tag, ItemKey::Composer, &meta.composer);
+    set_or_remove_text(tag, ItemKey::OriginalArtist, &meta.original_artist);
+    set_or_remove_text(tag, ItemKey::CopyrightMessage, &meta.copyright);
+
+    if let Some(y) = year {
+        tag.set_date(Timestamp {
+            year: y,
+            month: None,
+            day: None,
+            hour: None,
+            minute: None,
+            second: None,
+        });
+    } else {
+        tag.remove_date();
+    }
+    if let Some(n) = track_number {
+        tag.set_track(n);
+    } else {
+        tag.remove_track();
+    }
+    if let Some(n) = track_total {
+        tag.set_track_total(n);
+    } else {
+        tag.remove_track_total();
+    }
+    if let Some(n) = disc_number {
+        tag.set_disk(n);
+    } else {
+        tag.remove_disk();
+    }
+    if let Some(n) = disc_total {
+        tag.set_disk_total(n);
+    } else {
+        tag.remove_disk_total();
+    }
+
+    match cover {
+        CoverEdit::Keep => {}
+        CoverEdit::Remove => {
+            while !tag.pictures().is_empty() {
+                tag.remove_picture(0);
+            }
+        }
+        CoverEdit::Replace(_) => {
+            if let Some(pic) = prepared_picture {
+                while !tag.pictures().is_empty() {
+                    tag.remove_picture(0);
+                }
+                tag.push_picture(pic);
+            }
+        }
+    }
+
+    tagged
+        .save_to_path(path, WriteOptions::default())
+        .map_err(|e| format!("Не удалось сохранить теги в файл: {e}"))?;
+
+    Ok(read_track(path.to_path_buf()))
+}
+
 pub fn cover_bytes(path: &Path) -> Option<Vec<u8>> {
     if let Some(bytes) = embedded_picture_candidates(path).into_iter().next() {
         return Some(bytes);
@@ -273,8 +547,34 @@ pub fn cover_bytes(path: &Path) -> Option<Vec<u8>> {
     None
 }
 
+/// Relaxed mode skips a broken ID3 frame instead of discarding the rest of the tag.
+/// FLAC that already begins with `fLaC` must not be scanned for a later `ID3` byte
+/// sequence: lofty will treat one inside APPLICATION or SEEKTABLE as a tag header,
+/// seek past the real marker, and fail with "file missing fLaC stream marker".
+fn probe_options(path: &Path) -> ParseOptions {
+    let mut options = ParseOptions::new().parsing_mode(ParsingMode::Relaxed);
+    if starts_with_magic(path, b"fLaC") {
+        options = options.max_junk_bytes(0);
+    }
+    options
+}
+
+fn starts_with_magic(path: &Path, magic: &[u8]) -> bool {
+    let mut buf = [0u8; 4];
+    if magic.len() > buf.len() {
+        return false;
+    }
+    let Ok(mut file) = fs::File::open(path) else {
+        return false;
+    };
+    match file.read(&mut buf) {
+        Ok(n) if n >= magic.len() => &buf[..magic.len()] == magic,
+        _ => false,
+    }
+}
+
 fn embedded_picture_candidates(path: &Path) -> Vec<Vec<u8>> {
-    let options = ParseOptions::new().read_properties(false);
+    let options = probe_options(path).read_properties(false);
     let Ok(tagged) = Probe::open(path).and_then(|probe| probe.options(options).read()) else {
         return Vec::new();
     };
@@ -309,38 +609,69 @@ fn decode_and_encode_thumb(data: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+const ART_SUBDIRS: &[&str] = &["scans", "scan", "artwork", "covers", "cover"];
+
 fn discover_dir_covers(dir: &Path, root: Option<&Path>) -> Vec<PathBuf> {
     let Ok(rd) = fs::read_dir(dir) else {
         return Vec::new();
     };
     let is_root = root == Some(dir);
     let mut found: Vec<(u8, String, PathBuf)> = Vec::new();
+    let mut art_dirs: Vec<PathBuf> = Vec::new();
     for entry in rd.flatten() {
         let path = entry.path();
-        if !path.is_file() {
+        if path.is_dir() {
+            if is_art_subdir(&path) {
+                art_dirs.push(path);
+            }
             continue;
         }
-        let is_image = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| IMAGE_EXT.iter().any(|ext| ext.eq_ignore_ascii_case(e)));
-        if !is_image {
-            continue;
+        if let Some(item) = rank_cover_file(&path, is_root) {
+            found.push(item);
         }
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
-        let rank = match stem.as_str() {
-            "cover" | "front" => 0,
-            "folder" | "album" | "albumart" | "albumartsmall" | "artwork" | "art" => 1,
-            s if s.contains("cover") || s.contains("front") || s.contains("folder") => 2,
-            _ if !is_root => 3,
-            _ => continue,
+    }
+    for art_dir in art_dirs {
+        let Ok(rd) = fs::read_dir(&art_dir) else {
+            continue;
         };
-        let lower_name =
-            path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
-        found.push((rank, lower_name, path));
+        for entry in rd.flatten() {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            if let Some(item) = rank_cover_file(&path, false) {
+                found.push(item);
+            }
+        }
     }
     found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
     found.into_iter().map(|(_, _, path)| path).collect()
+}
+
+fn is_art_subdir(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| ART_SUBDIRS.iter().any(|art| art.eq_ignore_ascii_case(name)))
+}
+
+fn rank_cover_file(path: &Path, is_root: bool) -> Option<(u8, String, PathBuf)> {
+    let is_image = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| IMAGE_EXT.iter().any(|ext| ext.eq_ignore_ascii_case(e)));
+    if !is_image {
+        return None;
+    }
+    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("").to_ascii_lowercase();
+    let rank = match stem.as_str() {
+        "cover" | "front" => 0,
+        "folder" | "album" | "albumart" | "albumartsmall" | "artwork" | "art" => 1,
+        s if s.contains("cover") || s.contains("front") || s.contains("folder") => 2,
+        _ if !is_root => 3,
+        _ => return None,
+    };
+    let lower_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    Some((rank, lower_name, path.to_path_buf()))
 }
 
 #[derive(Clone)]
@@ -644,36 +975,94 @@ mod tests {
         out
     }
 
-    fn minimal_flac_with_picture(pic_data: &[u8]) -> Vec<u8> {
-        let mut out = Vec::new();
-        out.extend_from_slice(b"fLaC");
-        // STREAMINFO block (type 0, not last, len 34)
-        out.extend_from_slice(&[0x00, 0x00, 0x00, 34]);
+    fn push_flac_block(out: &mut Vec<u8>, block_type: u8, last: bool, data: &[u8]) {
+        let len = data.len() as u32;
+        let mut head = block_type & 0x7f;
+        if last {
+            head |= 0x80;
+        }
+        out.push(head);
+        out.push(((len >> 16) & 0xff) as u8);
+        out.push(((len >> 8) & 0xff) as u8);
+        out.push((len & 0xff) as u8);
+        out.extend_from_slice(data);
+    }
+
+    fn flac_streaminfo() -> [u8; 34] {
         let mut streaminfo = [0u8; 34];
-        streaminfo[10] = 0x0A; // 44100 Hz (20 bits) | 2ch-1 (3 bits) | 16bps-1 (5 bits)
+        streaminfo[10] = 0x0A;
         streaminfo[11] = 0xC4;
         streaminfo[12] = 0x42;
         streaminfo[13] = 0xF0;
-        out.extend_from_slice(&streaminfo);
-        // PICTURE block (type 6, last)
+        streaminfo
+    }
+
+    fn flac_picture_payload(pic_data: &[u8]) -> Vec<u8> {
         let mime = b"image/jpeg";
         let mut pic = Vec::new();
-        pic.extend_from_slice(&3u32.to_be_bytes()); // CoverFront
+        pic.extend_from_slice(&3u32.to_be_bytes());
         pic.extend_from_slice(&(mime.len() as u32).to_be_bytes());
         pic.extend_from_slice(mime);
-        pic.extend_from_slice(&0u32.to_be_bytes()); // description len
-        pic.extend_from_slice(&0u32.to_be_bytes()); // width
-        pic.extend_from_slice(&0u32.to_be_bytes()); // height
-        pic.extend_from_slice(&0u32.to_be_bytes()); // depth
-        pic.extend_from_slice(&0u32.to_be_bytes()); // colors
+        pic.extend_from_slice(&0u32.to_be_bytes());
+        pic.extend_from_slice(&0u32.to_be_bytes());
+        pic.extend_from_slice(&0u32.to_be_bytes());
+        pic.extend_from_slice(&0u32.to_be_bytes());
+        pic.extend_from_slice(&0u32.to_be_bytes());
         pic.extend_from_slice(&(pic_data.len() as u32).to_be_bytes());
         pic.extend_from_slice(pic_data);
-        let len = pic.len() as u32;
-        out.push(0x80 | 6);
-        out.push(((len >> 16) & 0xFF) as u8);
-        out.push(((len >> 8) & 0xFF) as u8);
-        out.push((len & 0xFF) as u8);
-        out.extend_from_slice(&pic);
+        pic
+    }
+
+    fn minimal_flac_with_picture(pic_data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"fLaC");
+        push_flac_block(&mut out, 0, false, &flac_streaminfo());
+        push_flac_block(&mut out, 6, true, &flac_picture_payload(pic_data));
+        out
+    }
+
+    fn flac_with_false_id3_before_picture(pic_data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"fLaC");
+        push_flac_block(&mut out, 0, false, &flac_streaminfo());
+        let mut app = b"test".to_vec();
+        app.extend_from_slice(b"ID3\x03\x00\x00\x00\x00\x01\x10");
+        app.resize(64, 0);
+        push_flac_block(&mut out, 2, false, &app);
+        push_flac_block(&mut out, 6, true, &flac_picture_payload(pic_data));
+        out
+    }
+
+    fn synchsafe(n: u32) -> [u8; 4] {
+        [
+            ((n >> 21) & 0x7f) as u8,
+            ((n >> 14) & 0x7f) as u8,
+            ((n >> 7) & 0x7f) as u8,
+            (n & 0x7f) as u8,
+        ]
+    }
+
+    fn id3v23_short_tipl_with_apic(jpeg: &[u8]) -> Vec<u8> {
+        let mut apic_body = Vec::new();
+        apic_body.push(0);
+        apic_body.extend_from_slice(b"image/jpeg\0");
+        apic_body.push(3);
+        apic_body.push(0);
+        apic_body.extend_from_slice(jpeg);
+
+        let mut frames = Vec::new();
+        frames.extend_from_slice(b"TIPL");
+        frames.extend_from_slice(&1u32.to_be_bytes());
+        frames.extend_from_slice(&[0, 0, 0]);
+        frames.extend_from_slice(b"APIC");
+        frames.extend_from_slice(&(apic_body.len() as u32).to_be_bytes());
+        frames.extend_from_slice(&[0, 0]);
+        frames.extend_from_slice(&apic_body);
+
+        let mut out = Vec::new();
+        out.extend_from_slice(b"ID3\x03\x00\x00");
+        out.extend_from_slice(&synchsafe(frames.len() as u32));
+        out.extend_from_slice(&frames);
         out
     }
 
@@ -730,6 +1119,73 @@ mod tests {
     }
 
     #[test]
+    fn short_tipl_frame_still_yields_apic() {
+        let root = temp_dir();
+        let path = root.join("erdling.mp3");
+        let jpeg = sample_jpeg(24, 16);
+        fs::write(&path, id3v23_short_tipl_with_apic(&jpeg)).unwrap();
+
+        let best_attempt =
+            Probe::open(&path).unwrap().options(ParseOptions::new().read_properties(false)).read();
+        assert!(best_attempt.is_err());
+
+        let bytes = cover_bytes(&path).unwrap();
+        assert_eq!(bytes, jpeg);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn flac_application_block_id3_bytes_still_yield_picture() {
+        let root = temp_dir();
+        let path = root.join("believe.flac");
+        let jpeg = sample_jpeg(20, 12);
+        let bytes = flac_with_false_id3_before_picture(&jpeg);
+        assert!(bytes.len() < 1024);
+        assert!(bytes.windows(3).any(|window| window == b"ID3"));
+        fs::write(&path, &bytes).unwrap();
+
+        let best_attempt = Probe::open(&path).unwrap().read();
+        assert!(best_attempt.is_err());
+
+        assert_eq!(cover_bytes(&path).as_deref(), Some(jpeg.as_slice()));
+
+        let mut prefixed = b"JUNK".to_vec();
+        prefixed.extend_from_slice(b"ID3\x03\x00\x00\x00\x00\x00\x00");
+        prefixed.extend_from_slice(&minimal_flac_with_picture(&jpeg));
+        let prefixed_path = root.join("prefixed.flac");
+        fs::write(&prefixed_path, &prefixed).unwrap();
+        assert_eq!(cover_bytes(&prefixed_path).as_deref(), Some(jpeg.as_slice()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cover_fallback_reads_scans_and_skips_unrelated_dirs() {
+        let root = temp_dir();
+        let album = root.join("Freundschaft");
+        let scans = album.join("Scans");
+        let photos = album.join("Photos");
+        fs::create_dir_all(&scans).unwrap();
+        fs::create_dir_all(&photos).unwrap();
+        let track = album.join("Wanderlust.flac");
+        fs::write(&track, b"not-audio").unwrap();
+        fs::write(scans.join("002.jpg"), sample_jpeg(8, 8)).unwrap();
+        fs::write(scans.join("001.jpg"), sample_jpeg(32, 32)).unwrap();
+        fs::write(photos.join("001.jpg"), sample_jpeg(4, 4)).unwrap();
+
+        let cache = CoverCache::new(Some(root.clone()));
+        let thumb = cache.thumbnail_jpeg(&track).unwrap();
+        let decoded = image::load_from_memory(&thumb).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (32, 32));
+
+        fs::write(scans.join("Digi Front.jpg"), sample_jpeg(40, 20)).unwrap();
+        let cache = CoverCache::new(Some(root.clone()));
+        let thumb = cache.thumbnail_jpeg(&track).unwrap();
+        let decoded = image::load_from_memory(&thumb).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (40, 20));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn tiff_cover_decodes_and_deduplicates() {
         let tiff = sample_tiff(300, 300);
         let cache = CoverCache::new(None);
@@ -752,6 +1208,74 @@ mod tests {
         assert!(!playlist.path.exists());
         // Deleting an already-missing file succeeds.
         delete_playlist(&playlist).unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn sample_png(w: u32, h: u32) -> Vec<u8> {
+        use image::ImageEncoder;
+        let img = image::RgbaImage::from_fn(w, h, |x, y| {
+            image::Rgba([(x * 16) as u8, (y * 16) as u8, 200, 255])
+        });
+        let mut out = Vec::new();
+        let enc = image::codecs::png::PngEncoder::new(&mut out);
+        enc.write_image(img.as_raw(), w, h, image::ExtendedColorType::Rgba8).unwrap();
+        out
+    }
+
+    fn minimal_flac() -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(b"fLaC");
+        out.extend_from_slice(&[0x80, 0x00, 0x00, 34]);
+        let mut streaminfo = [0u8; 34];
+        streaminfo[10] = 0x0A;
+        streaminfo[11] = 0xC4;
+        streaminfo[12] = 0x42;
+        streaminfo[13] = 0xF0;
+        out.extend_from_slice(&streaminfo);
+        out
+    }
+
+    #[test]
+    fn write_and_read_track_metadata_roundtrip_with_cover() {
+        let root = temp_dir();
+        let flac = root.join("sample.flac");
+        fs::write(&flac, minimal_flac()).unwrap();
+        let png = sample_png(16, 16);
+
+        let meta = TrackMetadata {
+            title: "Midnight Signal".into(),
+            artist: "KaltVox Artist".into(),
+            album_artist: "Various".into(),
+            album: "Night Shift".into(),
+            year: "2026".into(),
+            track_number: "3".into(),
+            track_total: "12".into(),
+            disc_number: "1".into(),
+            disc_total: "2".into(),
+            genre: "Electronic".into(),
+            comment: "Edited in test".into(),
+            composer: "Composer Name".into(),
+            original_artist: "Orig Artist".into(),
+            copyright: "2026 Test".into(),
+        };
+
+        let updated = write_track_metadata(&flac, &meta, &CoverEdit::Replace(png.clone())).unwrap();
+        assert_eq!(updated.title, "Midnight Signal");
+        assert_eq!(updated.artist, "KaltVox Artist");
+        assert_eq!(updated.album, "Night Shift");
+
+        let loaded = read_track_metadata(&flac).unwrap();
+        // lofty 0.26 maps ItemKey::OriginalArtist only to ID3v2 (TOPE), not VorbisComments.
+        let mut expected = meta.clone();
+        expected.original_artist.clear();
+        assert_eq!(loaded.meta, expected);
+        assert_eq!(loaded.embedded_cover.as_deref(), Some(png.as_slice()));
+        assert_eq!(loaded.format_label, "FLAC");
+
+        write_track_metadata(&flac, &meta, &CoverEdit::Remove).unwrap();
+        let after_remove = read_track_metadata(&flac).unwrap();
+        assert!(after_remove.embedded_cover.is_none());
+        assert_eq!(after_remove.meta.title, "Midnight Signal");
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -19,17 +19,88 @@
 //! Playback and the music library. The egui shell calls these methods directly.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::audio::Engine;
 use crate::config::{self, Config};
 use crate::library::{self, Library, Playlist, Track};
 use crate::store::{
-    self, LibraryPatch, PlaylistDraft, Store, SyncEvent, ThumbCommand, ThumbEvent, ThumbState,
+    self, CoverHash, LibraryPatch, PlaylistDraft, Store, SyncEvent, ThumbBatchItem, ThumbCommand,
+    ThumbEvent, ThumbState,
 };
+
+const COVER_CACHE_CAP: usize = 512;
+
+/// Bounded least-recently-used map backed by a `HashMap` and monotonic access stamp.
+pub(crate) struct LruMap<K, V> {
+    map: HashMap<K, (V, u64)>,
+    clock: u64,
+    cap: usize,
+}
+
+impl<K, V> LruMap<K, V>
+where
+    K: Eq + Hash + Clone,
+{
+    pub(crate) fn new(cap: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            clock: 0,
+            cap: cap.max(1),
+        }
+    }
+
+    pub(crate) fn get(&mut self, key: &K) -> Option<&V> {
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        if let Some((value, last)) = self.map.get_mut(key) {
+            *last = stamp;
+            Some(value)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: K, value: V) {
+        self.clock = self.clock.wrapping_add(1);
+        let stamp = self.clock;
+        if self.map.contains_key(&key) {
+            self.map.insert(key, (value, stamp));
+            return;
+        }
+        while self.map.len() >= self.cap {
+            if let Some(oldest_key) =
+                self.map.iter().min_by_key(|(_, (_, last))| *last).map(|(k, _)| k.clone())
+            {
+                self.map.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+        self.map.insert(key, (value, stamp));
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        self.clock = 0;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+}
+
+pub(crate) enum CachedThumb {
+    Pending,
+    Missing,
+    Ready(CoverHash, Arc<[u8]>),
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PlaylistMembership {
@@ -42,14 +113,18 @@ pub struct Player {
     pub config: Config,
     engine: Engine,
     library: Option<Library>,
+    library_generation: u64,
     store: Option<Store>,
     scan: Option<Receiver<SyncEvent>>,
+    scan_join: Option<JoinHandle<()>>,
     scan_progress: Option<(usize, usize)>,
     library_ready: bool,
     notify: Arc<dyn Fn() + Send + Sync>,
     thumb_cmd: Option<Sender<ThumbCommand>>,
     thumb_rx: Option<Receiver<ThumbEvent>>,
-    thumbs: HashMap<String, Option<Vec<u8>>>,
+    thumb_join: Option<JoinHandle<()>>,
+    track_cover_hash: HashMap<String, Option<CoverHash>>,
+    cover_bytes: LruMap<CoverHash, Arc<[u8]>>,
     thumb_pending: HashSet<String>,
     frame_requests: Vec<PathBuf>,
     frame_request_set: HashSet<String>,
@@ -75,14 +150,18 @@ impl Player {
             config,
             engine,
             library: None,
+            library_generation: 0,
             store: None,
             scan: None,
+            scan_join: None,
             scan_progress: None,
             library_ready: false,
             notify: Arc::new(|| {}),
             thumb_cmd: None,
             thumb_rx: None,
-            thumbs: HashMap::new(),
+            thumb_join: None,
+            track_cover_hash: HashMap::new(),
+            cover_bytes: LruMap::new(COVER_CACHE_CAP),
             thumb_pending: HashSet::new(),
             frame_requests: Vec::new(),
             frame_request_set: HashSet::new(),
@@ -120,6 +199,7 @@ impl Player {
                     match store.load(&dir) {
                         Ok(lib) => {
                             self.library = Some(lib);
+                            self.library_generation = self.library_generation.wrapping_add(1);
                             self.restore_selection();
                         }
                         Err(error) => self.status = error,
@@ -138,8 +218,16 @@ impl Player {
         }
     }
 
+    fn stop_scan_worker(&mut self) {
+        self.scan = None;
+        if let Some(handle) = self.scan_join.take() {
+            let _ = handle.join();
+        }
+    }
+
     fn restart_thumb_worker(&mut self, dir: Option<PathBuf>) {
-        self.thumbs.clear();
+        self.track_cover_hash.clear();
+        self.cover_bytes.clear();
         self.thumb_pending.clear();
         self.frame_requests.clear();
         self.frame_request_set.clear();
@@ -148,18 +236,17 @@ impl Player {
         self.cover_generation = self.cover_generation.wrapping_add(1);
         self.thumb_cmd = None;
         self.thumb_rx = None;
-        if let Some(dir) = dir {
+        if let Some(handle) = self.thumb_join.take() {
+            let _ = handle.join();
+        }
+        if let (Some(dir), Some(store)) = (dir, self.store.clone()) {
             let (cmd_tx, cmd_rx) = mpsc::channel();
             let (evt_tx, evt_rx) = mpsc::channel();
-            store::spawn_thumb_worker(
-                dir,
-                config::database_path(),
-                cmd_rx,
-                evt_tx,
-                Arc::clone(&self.notify),
-            );
+            let handle =
+                store::spawn_thumb_worker(dir, store, cmd_rx, evt_tx, Arc::clone(&self.notify));
             self.thumb_cmd = Some(cmd_tx);
             self.thumb_rx = Some(evt_rx);
+            self.thumb_join = Some(handle);
         }
     }
 
@@ -170,15 +257,21 @@ impl Player {
                 tracks: Vec::new(),
                 playlists: Vec::new(),
             });
+            self.library_generation = self.library_generation.wrapping_add(1);
         }
         self.library_ready = false;
         self.scan_progress = None;
+        self.stop_scan_worker();
         self.restart_thumb_worker(Some(dir.clone()));
+        let Some(store) = self.store.clone() else {
+            self.library_ready = true;
+            return;
+        };
         let (tx, rx) = mpsc::channel();
         self.scan = Some(rx);
-        let db = config::database_path();
         let notify = Arc::clone(&self.notify);
-        std::thread::spawn(move || store::sync_directory(&dir, &db, tx, notify));
+        self.scan_join =
+            Some(std::thread::spawn(move || store::sync_directory(&dir, store, tx, notify)));
     }
 
     pub fn poll(&mut self) -> bool {
@@ -225,9 +318,18 @@ impl Player {
                 match rx.try_recv() {
                     Ok(ThumbEvent {
                         path,
+                        hash,
                         jpeg,
                     }) => {
-                        self.thumbs.insert(path.clone(), jpeg);
+                        match (hash, jpeg) {
+                            (Some(h), Some(bytes)) => {
+                                self.cover_bytes.insert(h, bytes);
+                                self.track_cover_hash.insert(path.clone(), Some(h));
+                            }
+                            _ => {
+                                self.track_cover_hash.insert(path.clone(), None);
+                            }
+                        }
                         self.thumb_pending.remove(&path);
                         self.last_prioritized.remove(&path);
                         changed = true;
@@ -242,6 +344,9 @@ impl Player {
         }
         if done {
             self.scan = None;
+            if let Some(handle) = self.scan_join.take() {
+                let _ = handle.join();
+            }
             self.scan_progress = None;
             self.library_ready = true;
             if self.status == "Scanning…" {
@@ -257,6 +362,10 @@ impl Player {
 
     pub(crate) fn library(&self) -> Option<&Library> {
         self.library.as_ref()
+    }
+
+    pub(crate) fn library_generation(&self) -> u64 {
+        self.library_generation
     }
 
     pub(crate) fn sidebar(&self) -> &[usize] {
@@ -285,8 +394,14 @@ impl Player {
 
     pub(crate) fn request_thumb(&mut self, path: &Path) {
         let key = path.to_string_lossy().into_owned();
-        if self.thumbs.contains_key(&key) {
-            return;
+        if let Some(entry) = self.track_cover_hash.get(&key) {
+            if let Some(hash) = entry {
+                if self.cover_bytes.get(hash).is_some() {
+                    return;
+                }
+            } else {
+                return;
+            }
         }
         if self.frame_request_set.insert(key) {
             self.frame_requests.push(path.to_path_buf());
@@ -300,7 +415,14 @@ impl Player {
         let batch: Vec<PathBuf> = self
             .frame_requests
             .drain(..)
-            .filter(|path| !self.thumbs.contains_key(path.to_string_lossy().as_ref()))
+            .filter(|path| {
+                let key = path.to_string_lossy();
+                match self.track_cover_hash.get(key.as_ref()) {
+                    Some(None) => false,
+                    Some(Some(hash)) => self.cover_bytes.get(hash).is_none(),
+                    None => true,
+                }
+            })
             .collect();
         self.frame_request_set.clear();
         if batch.is_empty() {
@@ -317,34 +439,94 @@ impl Player {
         }
     }
 
-    pub(crate) fn thumbnail(&mut self, path: &Path) -> ThumbState {
+    pub(crate) fn prefetch_thumbnails(&mut self, paths: &[&Path]) {
+        if paths.is_empty() {
+            return;
+        }
+        let Some(store) = self.store.clone() else {
+            return;
+        };
+        let mut seen = HashSet::new();
+        let mut query: Vec<(String, &Path)> = Vec::new();
+        for &path in paths {
+            let key = path.to_string_lossy().into_owned();
+            if let Some(entry) = self.track_cover_hash.get(&key) {
+                match entry {
+                    None => continue,
+                    Some(hash) => {
+                        if self.cover_bytes.get(hash).is_some() {
+                            continue;
+                        }
+                    }
+                }
+            }
+            if self.thumb_pending.contains(&key) {
+                continue;
+            }
+            if seen.insert(key.clone()) {
+                query.push((key, path));
+            }
+        }
+        if query.is_empty() {
+            return;
+        }
+        let path_refs: Vec<&Path> = query.iter().map(|(_, p)| *p).collect();
+        let Ok(items) = store.thumbs_batch(&path_refs) else {
+            return;
+        };
+        for ((key, path), item) in query.into_iter().zip(items) {
+            match item {
+                ThumbBatchItem::Ready(hash, arc) => {
+                    self.cover_bytes.insert(hash, arc);
+                    self.track_cover_hash.insert(key, Some(hash));
+                }
+                ThumbBatchItem::Missing => {
+                    self.track_cover_hash.insert(key, None);
+                }
+                ThumbBatchItem::Pending => {
+                    self.thumb_pending.insert(key);
+                    self.request_thumb(path);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn thumbnail(&mut self, path: &Path) -> CachedThumb {
         let key = path.to_string_lossy().into_owned();
-        if let Some(cached) = self.thumbs.get(&key) {
-            return match cached {
-                Some(bytes) => ThumbState::Ready(bytes.clone()),
-                None => ThumbState::Missing,
-            };
+        if let Some(cached) = self.track_cover_hash.get(&key).copied() {
+            match cached {
+                None => return CachedThumb::Missing,
+                Some(hash) => {
+                    if let Some(bytes) = self.cover_bytes.get(&hash) {
+                        return CachedThumb::Ready(hash, Arc::clone(bytes));
+                    }
+                }
+            }
         }
         if self.thumb_pending.contains(&key) {
-            return ThumbState::Pending;
+            return CachedThumb::Pending;
         }
-        let state = self
+        let (hash, state) = self
             .store
             .as_ref()
-            .and_then(|store| store.thumb(path).ok())
-            .unwrap_or(ThumbState::Pending);
-        match &state {
-            ThumbState::Ready(bytes) => {
-                self.thumbs.insert(key, Some(bytes.clone()));
+            .and_then(|store| store.thumb_with_hash(path).ok())
+            .unwrap_or((None, ThumbState::Pending));
+        match (hash, state) {
+            (Some(h), ThumbState::Ready(bytes)) => {
+                let arc: Arc<[u8]> = Arc::from(bytes);
+                self.cover_bytes.insert(h, Arc::clone(&arc));
+                self.track_cover_hash.insert(key, Some(h));
+                CachedThumb::Ready(h, arc)
             }
-            ThumbState::Missing => {
-                self.thumbs.insert(key, None);
+            (_, ThumbState::Missing) => {
+                self.track_cover_hash.insert(key, None);
+                CachedThumb::Missing
             }
-            ThumbState::Pending => {
+            _ => {
                 self.thumb_pending.insert(key);
+                CachedThumb::Pending
             }
         }
-        state
     }
 
     pub(crate) fn cover_generation(&self) -> u64 {
@@ -428,6 +610,7 @@ impl Player {
                 tracks: Vec::new(),
                 playlists: Vec::new(),
             });
+            self.library_generation = self.library_generation.wrapping_add(1);
             self.selected = None;
             self.sidebar.clear();
             self.play_origin.clear();
@@ -437,11 +620,12 @@ impl Player {
             self.engine.stop();
             self.playing = false;
             self.library = None;
+            self.library_generation = self.library_generation.wrapping_add(1);
             self.sidebar.clear();
             self.play_origin.clear();
             self.playing_index = None;
             self.selected = None;
-            self.scan = None;
+            self.stop_scan_worker();
             self.scan_progress = None;
             self.restart_thumb_worker(None);
             self.library_ready = true;
@@ -482,11 +666,12 @@ impl Player {
         self.play_origin.clear();
         self.sidebar.clear();
         self.selected = None;
-        self.scan = None;
+        self.stop_scan_worker();
         self.scan_progress = None;
         self.restart_thumb_worker(None);
         self.store = None;
         self.library = None;
+        self.library_generation = self.library_generation.wrapping_add(1);
 
         let db_path = config::database_path();
         if let Err(error) = delete_database_files(&db_path) {
@@ -727,6 +912,121 @@ impl Player {
         }
     }
 
+    pub(crate) fn move_sidebar_rows(
+        &mut self,
+        rows: &[usize],
+        insert_before: usize,
+    ) -> Option<Vec<usize>> {
+        let index = self.selected?;
+        let queue_matches_sidebar = self.play_origin == self.sidebar;
+        let result = {
+            let lib = self.library.as_mut()?;
+            let list = lib.playlists.get_mut(index)?;
+            let len = list.entries.len();
+            if len == 0 {
+                return None;
+            }
+            let mut sorted: Vec<usize> = rows.iter().copied().filter(|&r| r < len).collect();
+            sorted.sort_unstable();
+            sorted.dedup();
+            if sorted.is_empty() {
+                return None;
+            }
+            let insert_before = insert_before.min(len);
+            let before_count = sorted.iter().filter(|&&r| r < insert_before).count();
+            let dst = insert_before.saturating_sub(before_count);
+            let moved_set: HashSet<usize> = sorted.iter().copied().collect();
+            let moved: Vec<usize> = sorted.iter().map(|&r| list.entries[r]).collect();
+            let mut remaining: Vec<usize> = list
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !moved_set.contains(i))
+                .map(|(_, &entry)| entry)
+                .collect();
+            let dst = dst.min(remaining.len());
+            let moved_len = moved.len();
+            let mut new_entries = Vec::with_capacity(len);
+            new_entries.extend_from_slice(&remaining[..dst]);
+            new_entries.extend(moved);
+            new_entries.extend(remaining.drain(dst..));
+            if new_entries == list.entries {
+                return None;
+            }
+            let previous = std::mem::replace(&mut list.entries, new_entries);
+            match library::write_playlist(&lib.root, list, &lib.tracks) {
+                Ok(()) => Ok((dst..dst + moved_len).collect::<Vec<_>>()),
+                Err(error) => {
+                    list.entries = previous;
+                    Err(error)
+                }
+            }
+        };
+        match result {
+            Ok(new_rows) => {
+                self.status.clear();
+                self.persist_playlists();
+                self.sync_sidebar();
+                if queue_matches_sidebar {
+                    self.play_origin = self.sidebar.clone();
+                }
+                Some(new_rows)
+            }
+            Err(error) => {
+                self.status = error;
+                None
+            }
+        }
+    }
+
+    pub(crate) fn save_track_metadata(
+        &mut self,
+        track_index: usize,
+        meta: &library::TrackMetadata,
+        cover: &library::CoverEdit,
+    ) -> Result<(), String> {
+        let path = self
+            .library
+            .as_ref()
+            .and_then(|lib| lib.tracks.get(track_index))
+            .map(|track| track.path.clone())
+            .ok_or_else(|| "Трек не найден в библиотеке.".to_string())?;
+        let updated = library::write_track_metadata(&path, meta, cover)?;
+        let stamp = library::file_stamp(&path)?;
+        let new_thumb = match cover {
+            library::CoverEdit::Replace(bytes) => {
+                library::encode_thumbnail_jpeg(bytes).or_else(|| library::thumbnail_jpeg(&path))
+            }
+            library::CoverEdit::Remove | library::CoverEdit::Keep => library::thumbnail_jpeg(&path),
+        };
+        if let Some(store) = &self.store {
+            let thumb_bytes = new_thumb.as_deref().unwrap_or(&[]);
+            store.upsert_track(&updated, &stamp, Some(thumb_bytes))?;
+        }
+        if let Some(lib) = self.library.as_mut() {
+            if let Some(slot) = lib.tracks.get_mut(track_index) {
+                *slot = updated;
+            }
+        }
+        let key = path.to_string_lossy().into_owned();
+        if let Some(bytes) = new_thumb {
+            let hash = store::cover_fingerprint(&bytes);
+            self.cover_bytes.insert(hash, Arc::from(bytes));
+            self.track_cover_hash.insert(key.clone(), Some(hash));
+        } else {
+            self.track_cover_hash.insert(key.clone(), None);
+        }
+        self.thumb_pending.remove(&key);
+        self.last_prioritized.remove(&key);
+        self.invalidated_covers.push(key);
+        if let Some(tx) = &self.thumb_cmd {
+            let _ = tx.send(ThumbCommand::Invalidate(vec![path]));
+        }
+        self.library_generation = self.library_generation.wrapping_add(1);
+        self.status.clear();
+        Ok(())
+    }
+
     pub(crate) fn play_playlist(&mut self, playlist_index: usize) {
         self.select_playlist(Some(playlist_index));
         if !self.sidebar.is_empty() {
@@ -827,7 +1127,7 @@ impl Player {
             let mut updated_paths = Vec::with_capacity(patch.updated.len());
             for track in &patch.updated {
                 let key = track.path.to_string_lossy().into_owned();
-                self.thumbs.remove(&key);
+                self.track_cover_hash.remove(&key);
                 self.thumb_pending.remove(&key);
                 self.last_prioritized.remove(&key);
                 self.invalidated_covers.push(key);
@@ -873,6 +1173,7 @@ impl Player {
             .collect();
         self.selected =
             selected_name.and_then(|name| lib.playlists.iter().position(|list| list.name == name));
+        self.library_generation = self.library_generation.wrapping_add(1);
         self.sync_sidebar();
     }
 
@@ -972,6 +1273,7 @@ impl Player {
             wanted.and_then(|name| lib.playlists.iter().position(|list| list.name == name));
         let count = lib.tracks.len();
         self.library = Some(lib);
+        self.library_generation = self.library_generation.wrapping_add(1);
         self.sync_sidebar();
         self.status = if count == 0 {
             "No audio files in that folder".into()
@@ -1215,5 +1517,56 @@ mod tests {
         // Succeeds when files are already absent.
         delete_database_files(&db).unwrap();
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn move_sidebar_rows_reorders_persists_m3u_and_updates_queue() {
+        let root = temp_music_dir();
+        let mut p = make_player(&root);
+        p.add_tracks_to_playlist(0, &[0, 1, 2, 3]);
+        p.select_playlist(Some(0));
+        p.play_origin = p.sidebar.clone();
+        assert_eq!(p.sidebar(), &[0, 1, 2, 3]);
+
+        // Move single row downward (row 0 -> before 3 => [1, 2, 0, 3]).
+        let moved = p.move_sidebar_rows(&[0], 3).unwrap();
+        assert_eq!(moved, vec![2]);
+        assert_eq!(p.sidebar(), &[1, 2, 0, 3]);
+        assert_eq!(p.play_origin, vec![1, 2, 0, 3]);
+
+        // No-op move returns None.
+        assert_eq!(p.move_sidebar_rows(&[2], 2), None);
+        assert_eq!(p.move_sidebar_rows(&[2], 3), None);
+
+        // Move single row upward (row 3 -> before 0 => [3, 1, 2, 0]).
+        let moved = p.move_sidebar_rows(&[3], 0).unwrap();
+        assert_eq!(moved, vec![0]);
+        assert_eq!(p.sidebar(), &[3, 1, 2, 0]);
+
+        // Move multi-selection ([0, 2] -> before 4 => [1, 0, 3, 2]).
+        let moved = p.move_sidebar_rows(&[0, 2], 4).unwrap();
+        assert_eq!(moved, vec![2, 3]);
+        assert_eq!(p.sidebar(), &[1, 0, 3, 2]);
+        assert_eq!(p.play_origin, vec![1, 0, 3, 2]);
+
+        // Verify .m3u order persisted on disk.
+        let m3u_text = std::fs::read_to_string(&p.library().unwrap().playlists[0].path).unwrap();
+        let lines = library::parse_m3u(&m3u_text);
+        assert_eq!(lines, vec!["t1.mp3", "t0.mp3", "t3.mp3", "t2.mp3"]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn lru_map_evicts_least_recently_used() {
+        let mut lru = LruMap::new(2);
+        lru.insert("a", 1);
+        lru.insert("b", 2);
+        assert_eq!(lru.get(&"a"), Some(&1));
+        lru.insert("c", 3);
+        assert_eq!(lru.len(), 2);
+        assert_eq!(lru.get(&"b"), None);
+        assert_eq!(lru.get(&"a"), Some(&1));
+        assert_eq!(lru.get(&"c"), Some(&3));
     }
 }

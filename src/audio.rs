@@ -26,6 +26,7 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
 use rodio::source::{SeekError, Source};
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Sample};
 
@@ -126,15 +127,35 @@ impl Viz {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BandBin {
+    i_lo: usize,
+    i_hi: usize,
+    interp_idx: usize,
+    interp_frac: f32,
+    tilt_db: f32,
+}
+
+impl BandBin {
+    const ZERO: Self = Self {
+        i_lo: 1,
+        i_hi: 0,
+        interp_idx: 0,
+        interp_frac: 0.0,
+        tilt_db: 0.0,
+    };
+}
+
 struct SpectrumAnalyzer {
+    fft: Arc<dyn RealToComplex<f32>>,
     hann: Box<[f32]>,
-    bit_rev: Box<[usize]>,
-    unpack_cos: Box<[f32]>,
-    unpack_sin: Box<[f32]>,
     samples: Box<[f32]>,
-    re: Box<[f32]>,
-    im: Box<[f32]>,
+    input: Vec<f32>,
+    spectrum: Vec<Complex<f32>>,
+    scratch: Vec<Complex<f32>>,
     mags: Box<[f32]>,
+    band_bins: [BandBin; BANDS],
+    cached_sr: u32,
     last_wp: usize,
     last_gen: u64,
     last_sr: u32,
@@ -143,32 +164,25 @@ struct SpectrumAnalyzer {
 
 impl SpectrumAnalyzer {
     fn new() -> Self {
+        let mut planner = RealFftPlanner::<f32>::new();
+        let fft = planner.plan_fft_forward(FFT_SIZE);
+        let input = fft.make_input_vec();
+        let spectrum = fft.make_output_vec();
+        let scratch = fft.make_scratch_vec();
         let hann = (0..FFT_SIZE)
             .map(|i| 0.5 * (1.0 - (TAU * i as f32 / (FFT_SIZE - 1) as f32).cos()))
             .collect::<Vec<_>>()
             .into_boxed_slice();
-        let bits = HALF.trailing_zeros();
-        let bit_rev = (0..HALF)
-            .map(|i| i.reverse_bits() >> (usize::BITS - bits))
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let unpack_cos = (0..HALF)
-            .map(|k| (TAU * k as f32 / FFT_SIZE as f32).cos())
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
-        let unpack_sin = (0..HALF)
-            .map(|k| -(TAU * k as f32 / FFT_SIZE as f32).sin())
-            .collect::<Vec<_>>()
-            .into_boxed_slice();
         Self {
+            fft,
             hann,
-            bit_rev,
-            unpack_cos,
-            unpack_sin,
             samples: vec![0.0; FFT_SIZE].into_boxed_slice(),
-            re: vec![0.0; HALF].into_boxed_slice(),
-            im: vec![0.0; HALF].into_boxed_slice(),
+            input,
+            spectrum,
+            scratch,
             mags: vec![0.0; HALF + 1].into_boxed_slice(),
+            band_bins: [BandBin::ZERO; BANDS],
+            cached_sr: 0,
             last_wp: usize::MAX,
             last_gen: u64::MAX,
             last_sr: 0,
@@ -176,89 +190,57 @@ impl SpectrumAnalyzer {
         }
     }
 
-    fn compute_magnitudes(&mut self) {
-        for k in 0..HALF {
-            let even = 2 * k;
-            let odd = even + 1;
-            self.re[k] = self.samples[even] * self.hann[even];
-            self.im[k] = self.samples[odd] * self.hann[odd];
+    fn ensure_band_bins(&mut self, sample_rate: u32) {
+        if self.cached_sr == sample_rate {
+            return;
         }
-
-        // Bit-reversal permutation.
-        for i in 0..HALF {
-            let j = self.bit_rev[i];
-            if i < j {
-                self.re.swap(i, j);
-                self.im.swap(i, j);
-            }
-        }
-
-        // In-place iterative radix-2 Cooley-Tukey FFT on HALF complex samples.
-        let mut len = 2usize;
-        while len <= HALF {
-            let half = len / 2;
-            let angle = -TAU / len as f32;
-            let (wlen_sin, wlen_cos) = angle.sin_cos();
-            let mut start = 0usize;
-            while start < HALF {
-                let mut w_re = 1.0f32;
-                let mut w_im = 0.0f32;
-                for j in 0..half {
-                    let u = start + j;
-                    let v = u + half;
-                    let t_re = w_re * self.re[v] - w_im * self.im[v];
-                    let t_im = w_re * self.im[v] + w_im * self.re[v];
-                    let u_re = self.re[u];
-                    let u_im = self.im[u];
-                    self.re[u] = u_re + t_re;
-                    self.im[u] = u_im + t_im;
-                    self.re[v] = u_re - t_re;
-                    self.im[v] = u_im - t_im;
-                    let next_re = w_re * wlen_cos - w_im * wlen_sin;
-                    w_im = w_re * wlen_sin + w_im * wlen_cos;
-                    w_re = next_re;
-                }
-                start += len;
-            }
-            len <<= 1;
-        }
-
-        // Unpack HALF-point complex FFT into real FFT magnitudes [0..=HALF].
-        let norm_dc = FFT_SIZE as f32 * 0.5;
-        let norm = FFT_SIZE as f32 * 0.25;
-        self.mags[0] = (self.re[0] + self.im[0]).abs() / norm_dc;
-        self.mags[HALF] = (self.re[0] - self.im[0]).abs() / norm_dc;
-        for k in 1..HALF {
-            let mk = HALF - k;
-            let e_re = 0.5 * (self.re[k] + self.re[mk]);
-            let e_im = 0.5 * (self.im[k] - self.im[mk]);
-            let o_re = 0.5 * (self.im[k] + self.im[mk]);
-            let o_im = -0.5 * (self.re[k] - self.re[mk]);
-            let c = self.unpack_cos[k];
-            let s = self.unpack_sin[k];
-            let x_re = e_re + c * o_re - s * o_im;
-            let x_im = e_im + c * o_im + s * o_re;
-            self.mags[k] = (x_re * x_re + x_im * x_im).sqrt() / norm;
-        }
-    }
-
-    fn bands_from_mags(&self, sample_rate: u32) -> [f32; BANDS] {
         let df = sample_rate as f32 / FFT_SIZE as f32;
         let half_step = (FREQ_MAX / FREQ_MIN).powf(0.5 / (BANDS - 1) as f32);
-        let mut out = [0.0f32; BANDS];
-        for (band, slot) in out.iter_mut().enumerate() {
+        for (band, slot) in self.band_bins.iter_mut().enumerate() {
             let fc = band_center_hz(band);
             let f_lo = fc / half_step;
             let f_hi = fc * half_step;
             let b_lo = (f_lo / df).max(1.0);
             let b_hi = (f_hi / df).min(HALF as f32);
-            let i_lo = b_lo.ceil() as usize;
-            let i_hi = b_hi.floor() as usize;
-            let mag = if i_hi >= i_lo && i_hi <= HALF {
+            let bc = (fc / df).clamp(1.0, HALF as f32);
+            let interp_idx = (bc.floor() as usize).min(HALF - 1);
+            *slot = BandBin {
+                i_lo: b_lo.ceil() as usize,
+                i_hi: b_hi.floor() as usize,
+                interp_idx,
+                interp_frac: bc - interp_idx as f32,
+                tilt_db: 2.2 * (fc / 250.0).log2(),
+            };
+        }
+        self.cached_sr = sample_rate;
+    }
+
+    fn compute_magnitudes(&mut self) {
+        for i in 0..FFT_SIZE {
+            self.input[i] = self.samples[i] * self.hann[i];
+        }
+        let _ =
+            self.fft.process_with_scratch(&mut self.input, &mut self.spectrum, &mut self.scratch);
+        let norm_dc = FFT_SIZE as f32 * 0.5;
+        let norm = FFT_SIZE as f32 * 0.25;
+        self.mags[0] = self.spectrum[0].re.abs() / norm_dc;
+        self.mags[HALF] = self.spectrum[HALF].re.abs() / norm_dc;
+        for k in 1..HALF {
+            let c = self.spectrum[k];
+            self.mags[k] = (c.re * c.re + c.im * c.im).sqrt() / norm;
+        }
+    }
+
+    fn bands_from_mags(&mut self, sample_rate: u32) -> [f32; BANDS] {
+        self.ensure_band_bins(sample_rate);
+        let mut out = [0.0f32; BANDS];
+        for (band, slot) in out.iter_mut().enumerate() {
+            let cfg = self.band_bins[band];
+            let mag = if cfg.i_hi >= cfg.i_lo && cfg.i_hi <= HALF {
                 let mut peak = 0.0f32;
                 let mut sum_sq = 0.0f32;
-                let count = (i_hi - i_lo + 1) as f32;
-                for i in i_lo..=i_hi {
+                let count = (cfg.i_hi - cfg.i_lo + 1) as f32;
+                for i in cfg.i_lo..=cfg.i_hi {
                     let m = self.mags[i];
                     if m > peak {
                         peak = m;
@@ -268,14 +250,11 @@ impl SpectrumAnalyzer {
                 let rms = (sum_sq / count).sqrt();
                 0.65 * peak + 0.35 * rms
             } else {
-                let bc = (fc / df).clamp(1.0, HALF as f32);
-                let idx = (bc.floor() as usize).min(HALF - 1);
-                let frac = bc - idx as f32;
-                self.mags[idx] * (1.0 - frac) + self.mags[idx + 1] * frac
+                let idx = cfg.interp_idx;
+                self.mags[idx] * (1.0 - cfg.interp_frac) + self.mags[idx + 1] * cfg.interp_frac
             };
             let db = 20.0 * mag.max(1e-7).log10();
-            let tilt_db = 2.2 * (fc / 250.0).log2();
-            let norm = ((db + tilt_db + 58.0) / 54.0).clamp(0.0, 1.0);
+            let norm = ((db + cfg.tilt_db + 58.0) / 54.0).clamp(0.0, 1.0);
             *slot = norm.powf(1.15);
         }
         out
@@ -314,7 +293,7 @@ impl Engine {
             .as_ref()
             .ok_or_else(|| self.error.clone().unwrap_or_else(|| "Audio is unavailable".into()))?;
         let file = File::open(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-        let decoder = Decoder::try_from(BufReader::new(file))
+        let decoder = Decoder::try_from(BufReader::with_capacity(64 * 1024, file))
             .map_err(|e| format!("cannot decode {}: {e}", path.display()))?;
         let channels = decoder.channels().get().max(1);
         let sample_rate = decoder.sample_rate().get();

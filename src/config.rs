@@ -100,12 +100,12 @@ pub struct Placed {
 
 pub fn database_path() -> PathBuf {
     if cfg!(feature = "testui") {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("example").join("library.db")
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("example").join("library.redb")
     } else {
         config_path()
             .parent()
-            .map(|dir| dir.join("library.db"))
-            .unwrap_or_else(|| PathBuf::from("library.db"))
+            .map(|dir| dir.join("library.redb"))
+            .unwrap_or_else(|| PathBuf::from("library.redb"))
     }
 }
 
