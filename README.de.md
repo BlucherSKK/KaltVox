@@ -6,14 +6,15 @@
 
 # KaltVox
 
-**KaltVox** ist ein schneller, lokaler Desktop-Musikplayer im industriellen Stil, entwickelt in Rust mit `eframe`/`egui`, `rodio`, `lofty` und SQLite.
+**KaltVox** ist ein schneller, lokaler Desktop-Musikplayer im industriellen Stil, entwickelt in Rust mit `eframe`/`egui`, `rodio`, `lofty` und `redb`.
 
 ## Funktionen
 
-- **Lokale Bibliothek & schneller Start**: Durchsucht deinen Musikordner (`mp3`, `flac`, `ogg`, `opus`, `wav`, `m4a`, `aac`, `aiff`, `wv`), speichert Metadaten und Vorschaubilder in SQLite (WAL-Modus) und gleicht Änderungen inkrementell im Hintergrund ab.
-- **Playlists (`.m3u`)**: Erstelle, bearbeite und lösche `.m3u`-Playlists direkt im Hauptverzeichnis deiner Musiksammlung. Unterstützt Mehrfachauswahl (`Strg`/`Umschalt`) sowie Kontextmenüs mit Bestätigungsdialogen.
-- **32-Band Real-FFT-Spektrum-Visualisierer**: Mit der Bildwiederholrate des Monitors geglättet, gespeist aus einem lock-free PCM-Ringpuffer mit 4096-Punkt-Hann-FFT (`32 Hz`–`16 kHz`), Frequenzbeschriftung und Hover-Tooltips.
-- **Cover-Pipeline**: Unterstützt eingebettete Tags und Ordner-Cover (`JPEG`, `PNG`, `GIF`, `BMP`, `TIFF`, `WebP`), quadratische „Now Playing“-Ansicht, Catmull-Rom-Skalierung sowie einstellbare Thumbnail-Größe und Unschärfe (Standard: **`0.5 px`**).
+- **Lokale Bibliothek & schneller Start**: Durchsucht deinen Musikordner (`mp3`, `flac`, `ogg`, `opus`, `wav`, `m4a`, `aac`, `aiff`, `wv`) und speichert Metadaten in einer eingebetteten `redb`-Datenbank. Cover-JPEGs werden einmal pro Inhalts-Hash abgelegt. Ein erneuter Scan aktualisiert nur geänderte Dateien im Hintergrund: Tags lesen bis zu 8 Threads, Cover bis zu 6, sichtbare und laufende Titel kommen zuerst.
+- **Playlists (`.m3u`)**: Erstelle, bearbeite und lösche `.m3u`-Playlists direkt im Hauptverzeichnis deiner Musiksammlung. Ziehe einen Titel oder eine `Strg`/`Umschalt`-Auswahl, um die Reihenfolge zu ändern. Die neue Ordnung landet sofort in der `.m3u` und im Cache, die Wiedergabeliste bleibt synchron. Den Rest erledigen Kontextmenüs und Bestätigungsdialoge.
+- **Metadaten-Editor**: *«Редактировать метаданные»* im Kontextmenü von Bibliothek und Playlist bearbeitet Titel, Interpret, Album-Interpret, Album, Jahr, Titel- und Disc-Nummern, Genre, Komponist, Originalinterpret, Copyright und Kommentar. Dasselbe Fenster zeigt Format, Bitrate, Samplerate, Kanäle, Dauer und Dateigröße. Cover lassen sich ersetzen oder entfernen. Geschrieben wird über `lofty` direkt in die Audiodatei, der Cache wird sofort aktualisiert.
+- **32-Band-Spektrum**: Mit der Bildwiederholrate des Monitors geglättet, gespeist aus einem lock-free PCM-Ringpuffer. Die Bänder kommen aus einer 4096-Punkt-Hann-FFT (`realfft`, `32 Hz`–`16 kHz`), mit Frequenzbeschriftung und Hover-Tooltips. Bandgrenzen werden für die aktuelle Samplerate gecacht, ein Frame entfällt, wenn sich das Audiosignal nicht bewegt hat.
+- **Cover**: Eingebettete Bilder und Ordnerdateien (`JPEG`, `PNG`, `GIF`, `BMP`, `TIFF`, `WebP`), einschließlich der Unterordner `Scans`, `Artwork` und `Covers`. Ein defekter ID3-Frame und eine FLAC-Datei mit einer zufälligen `ID3`-Bytefolge in den Metadaten liefern ihr Bild trotzdem. Zeilen-Thumbnails sind 256-px-JPEGs, Dekodierung und Weichzeichnen laufen abseits des UI-Threads, mit Vorabruf in Scrollrichtung. Die „Now Playing“-Ansicht ist quadratisch. Thumbnail-Größe und Unschärfe sind einstellbar (Standard-Unschärfe: **`0.5 px`**).
 - **XML-basiertes Layout & Theme**: Positionen, Größen, Rahmen, Farben und Sitzungs-Standardwerte lassen sich vollständig über XML anpassen.
 - **Einstellungs-Overlay**: Zentriertes Einstellungsfenster (50 % × 50 %) mit transaktionalem `Save` / `Cancel`, `Delete DB` und flüssigem Scrollen.
 - **App-Icon & Linux-Systemtray**: Eingebettetes Vektor-Icon (`assets/kaltvox.svg`) für Programmfenster, Desktop-Datei (`assets/kaltvox.desktop`) und Linux-Tray (`StatusNotifierItem`) mit Aktionen für Anzeigen / Play-Pause / Zurück / Weiter / Beenden.
@@ -55,7 +56,7 @@ cargo run --release
 
 ### Entwicklungs-Features (Cargo)
 
-- `testui` — nutzt lokale Dateien `example/config.xml` und `example/library.db` statt des Benutzerverzeichnisses.
+- `testui` — nutzt lokale Dateien `example/config.xml` und `example/library.redb` statt des Benutzerverzeichnisses.
 - `test_donat_scan` — zeigt die Scan-Animation (ASCII-Torus) mit simuliertem Fortschritt.
 - `test_donat_read_cache` — zeigt die Cache-Lese-Animation mit unbestimmtem Fortschrittsbalken.
 
@@ -65,8 +66,8 @@ cargo run --features "testui test_donat_scan"
 
 ## Konfiguration
 
-- **Unix (Linux / macOS)**: `~/.config/kaltvox/config.xml` (Datenbank: `~/.config/kaltvox/library.db`)
-- **Windows**: `%APPDATA%\kaltvox\config.xml` (Datenbank: `%APPDATA%\kaltvox\library.db`)
+- **Unix (Linux / macOS)**: `~/.config/kaltvox/config.xml` (Cache: `~/.config/kaltvox/library.redb`)
+- **Windows**: `%APPDATA%\kaltvox\config.xml` (Cache: `%APPDATA%\kaltvox\library.redb`)
 
 Die Standard-Unschärfe für Miniaturansichten bei der Erstinstallation beträgt `0.5 px` (`<thumbBlur>0.5</thumbBlur>`). Die Standardvorlage liegt in `src/default_config.xml`.
 
@@ -76,7 +77,7 @@ Beide GitHub-Actions-Workflows werden **ausschließlich** über `workflow_dispat
 
 1. **`Release` (`.github/workflows/release.yml`)**
    - Liest die Version aus `RELESE.md` und erstellt/pusht den Tag `v<version>`.
-   - Baut Binärdateien für alle 8 Targets (`linux-{x86_64,aarch64}-{gnu,musl}`, `windows-{x86_64,aarch64}`, `macos-{arm64,x86_64}`).
+   - Baut Binärdateien für alle 8 Targets (`linux-{x86_64,aarch64}-{gnu,musl}`, `windows-{x86_64,aarch64}`, `macos-{arm64,x86_64}`). macOS `arm64` und `x86_64` werden auf `ubuntu-24.04` mit `cargo-zigbuild` und `MacOSX15.5.sdk` cross-kompiliert. Linux- und Windows-Builds nutzen Zig nicht.
    - Veröffentlicht das GitHub-Release mit den Hinweisen aus `RELESE.md` und `SHA256SUMS.txt`.
    - Erzeugt `PKGBUILD` + `.SRCINFO` und pusht Updates ins AUR (`kaltvox-bin` und `kaltvox`).
    - Erforderliche Repository-Secrets für das AUR:
