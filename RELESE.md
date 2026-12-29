@@ -1,20 +1,17 @@
-# v0.0.2
+# v0.1.1
 
-Feature release of **KaltVox** adding playlist drag-and-drop reordering, an EasyTAG-style metadata editor, vector app icon with Linux system tray support, Ubuntu-based macOS cross-compilation in CI, and a faster library cache, cover pipeline, and spectrum.
+Major UI release of **KaltVox** migrating the desktop interface from `eframe`/`egui` to **Tauri v2** with a modular **TypeScript** frontend bundled via **esbuild**, adding **48-language Rust-side localization**, instant placeholder startup with a spinning ASCII torus, album cover loading fixes, and an updated Nightly QA pipeline.
 
 ## What's New
 
-- **Drag-and-Drop Reordering in Playlists**: Drag a single track or a multi-selection (`Ctrl` / `Shift`) inside a playlist to reorder it. An amber drop indicator marks the insertion slot, the new order is persisted immediately to the `.m3u` file and the `redb` cache, and the active playback queue stays in sync.
-- **Track Metadata Editor (EasyTAG-style)**: Added *«Редактировать метаданные»* to track context menus (in both Library and Playlists). Edit title, artist, album artist, album, year, track/total, disc/total, genre, composer, original artist, copyright, and comment; inspect audio format, bitrate, sample rate, channels, duration, and file size; replace or remove embedded cover art (`JPEG`, `PNG`, `GIF`, `BMP`, `TIFF`, `WebP` auto-converted to JPEG). Changes are written directly to the audio file via `lofty`, immediately updated in `redb` and the cover caches.
-- **Vector Icon & Linux System Tray**: Added a transparent 5-layer vector icon (`assets/kaltvox.svg`), `.desktop` entry (`assets/kaltvox.desktop`), and Linux `StatusNotifierItem` system tray (`ksni` / `zbus`) with Show, Play/Pause, Previous, Next, and Quit actions.
-- **README Logo & CI Improvements**: Added the main KaltVox logo to the English, German, and Russian READMEs. Switched macOS (`arm64` / `x86_64`) release builds to cross-compilation on `ubuntu-24.04` via `cargo-zigbuild` and `MacOSX15.5.sdk`.
+- **Tauri v2 & Modular TypeScript UI**: Replaced `eframe`/`egui` with a Tauri v2 desktop shell and a modular TypeScript UI under `ui/src/`. The frontend is bundled via `esbuild` into a single minified `ui.js` placed next to `config.xml` on client installs (or loaded directly from `ui/dist/ui.js` with `--features testui`). Added `./scripts/build-ui.sh` and updated `./run.sh` to build the UI and launch with `testui`.
+- **48-Language Rust Localization (`i18n`)**: Added per-language translation modules under `src/i18n/<code>/mod.rs` exposing `(&str, &str)` tuple arrays for 48 major Arch Linux languages. The active language is detected automatically from `LC_ALL`, `LC_MESSAGES`, `LANG`, and `LANGUAGE`, and can be overridden in Settings via a custom industrial-styled dropdown persisted in `config.xml`. Localizes the UI, system tray menu, native dialogs, and backend status messages; replaces the empty-artist fallback label with localized *Unknown* / *«Неизвестен»*.
+- **Instant Startup UI (No Monotone Flash)**: Deferred audio sink initialization and moved `redb` cache bootstrapping off the startup path. Initial config is injected into the webview and the window stays hidden until the first full UI frame with the spinning ASCII torus is painted.
 
-## Performance
+## Fixes & QA
 
-- **`redb` Library Cache**: Replaced the SQLite (`rusqlite`) cache with an embedded `redb` database (`library.redb`). Track records are compact binary blobs, and cover JPEGs are stored once by content hash, so an album shares a single image. A scan writes batches without fsync and checkpoints when the pass finishes. Tag reads use up to 8 threads. Cover extraction uses up to 6 threads and pulls the visible and playing tracks to the front of the queue.
-- **Scroll-Friendly Covers**: Thumbnails are 256 px JPEGs. Identical embedded images are decoded once, and folder-art listings are cached per directory. The UI keeps an LRU of 512 cover payloads and 512 row textures, decodes and blurs row art on 2–4 background threads, and prefetches in the scroll direction. A visible row is promoted ahead of the prefetch queue.
-- **`realfft` Spectrum**: Replaced the hand-rolled complex FFT with a 4096-point real FFT. Band edges are cached for the current sample rate, and a frame is skipped when the PCM ring has not moved.
-- **Leaner Playback Build**: `rodio` no longer pulls `symphonia-all`; only the formats KaltVox plays are enabled, with `symphonia-simd`. Release builds use thin LTO, one codegen unit, stripped symbols, and `panic = abort`.
+- **Missing Album Covers Fixed**: Added album-subfolder sibling-cover fallback in `CoverCache`, bumped `TAG_PARSER_VERSION` to `3`, pooled `/cover` protocol requests with `spawn_blocking`, and fixed frontend image loading races.
+- **Nightly QA Updated for New Stack**: Added zero-dependency TypeScript UI tests (`./scripts/test-ui.sh`), Rust `i18n` completeness/placeholder/locale tests, updated `.github/workflows/qa-nightly.yml`, expanded `scripts/lsan.supp`, and refreshed `scripts/generate_qa_report.py` for Tauri v2, TypeScript/`esbuild`, and `redb`.
 
 ## Supported Platforms
 
