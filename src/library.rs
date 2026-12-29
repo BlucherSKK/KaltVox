@@ -189,6 +189,7 @@ pub struct CoverCache {
     root: Option<PathBuf>,
     decoded: Mutex<HashMap<(usize, u64, u64), Option<Vec<u8>>>>,
     dir_covers: Mutex<HashMap<PathBuf, Vec<PathBuf>>>,
+    dir_sibling_covers: Mutex<HashMap<PathBuf, Option<Vec<u8>>>>,
 }
 
 impl CoverCache {
@@ -197,14 +198,26 @@ impl CoverCache {
             root,
             decoded: Mutex::new(HashMap::new()),
             dir_covers: Mutex::new(HashMap::new()),
+            dir_sibling_covers: Mutex::new(HashMap::new()),
         }
     }
 
     pub fn thumbnail_jpeg(&self, path: &Path) -> Option<Vec<u8>> {
+        let dir = path.parent();
+        let is_subfolder = dir.is_some_and(|d| self.root.is_some() && self.root.as_deref() != Some(d));
         if let Some(jpeg) = self.embedded_thumbnail(path) {
+            if is_subfolder {
+                if let Some(d) = dir {
+                    let mut guard =
+                        self.dir_sibling_covers.lock().unwrap_or_else(|e| e.into_inner());
+                    if !matches!(guard.get(d), Some(Some(_))) {
+                        guard.insert(d.to_path_buf(), Some(jpeg.clone()));
+                    }
+                }
+            }
             return Some(jpeg);
         }
-        let dir = path.parent()?;
+        let dir = dir?;
         let candidates = self.dir_cover_candidates(dir);
         for file in candidates {
             if let Ok(bytes) = fs::read(&file) {
@@ -215,7 +228,42 @@ impl CoverCache {
                 }
             }
         }
+        if is_subfolder {
+            return self.dir_sibling_thumbnail(dir, path);
+        }
         None
+    }
+
+    fn dir_sibling_thumbnail(&self, dir: &Path, skip: &Path) -> Option<Vec<u8>> {
+        {
+            let guard = self.dir_sibling_covers.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(cached) = guard.get(dir) {
+                return cached.clone();
+            }
+        }
+        let mut siblings = Vec::new();
+        if let Ok(rd) = fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.is_file() && is_audio(&path) && path != skip {
+                    siblings.push(path);
+                }
+            }
+        }
+        siblings.sort();
+        let mut found = None;
+        for sibling in siblings {
+            if let Some(jpeg) = self.embedded_thumbnail(&sibling) {
+                found = Some(jpeg);
+                break;
+            }
+        }
+        let mut guard = self.dir_sibling_covers.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(Some(existing)) = guard.get(dir) {
+            return Some(existing.clone());
+        }
+        guard.insert(dir.to_path_buf(), found.clone());
+        found
     }
 
     fn embedded_thumbnail(&self, path: &Path) -> Option<Vec<u8>> {
@@ -1276,6 +1324,33 @@ mod tests {
         let after_remove = read_track_metadata(&flac).unwrap();
         assert!(after_remove.embedded_cover.is_none());
         assert_eq!(after_remove.meta.title, "Midnight Signal");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sibling_audio_cover_fallback_applies_only_in_subfolders() {
+        let root = temp_dir();
+        let album = root.join("Olympia");
+        fs::create_dir_all(&album).unwrap();
+
+        let jpeg = sample_jpeg(64, 64);
+
+        let with_cover = album.join("Feuerwasser.flac");
+        let without_cover = album.join("Goldmarie.flac");
+        fs::write(&with_cover, minimal_flac_with_picture(&jpeg)).unwrap();
+        fs::write(&without_cover, minimal_flac()).unwrap();
+
+        let loose_with_cover = root.join("loose_with.flac");
+        let loose_without_cover = root.join("loose_without.flac");
+        fs::write(&loose_with_cover, minimal_flac_with_picture(&jpeg)).unwrap();
+        fs::write(&loose_without_cover, minimal_flac()).unwrap();
+
+        let cache = CoverCache::new(Some(root.clone()));
+        assert!(cache.thumbnail_jpeg(&without_cover).is_some());
+        assert!(cache.thumbnail_jpeg(&with_cover).is_some());
+        assert!(cache.thumbnail_jpeg(&loose_with_cover).is_some());
+        assert!(cache.thumbnail_jpeg(&loose_without_cover).is_none());
+
         let _ = fs::remove_dir_all(&root);
     }
 }

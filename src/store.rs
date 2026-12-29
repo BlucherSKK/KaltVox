@@ -31,7 +31,7 @@ use crate::library::{self, Library, Playlist, Track};
 
 pub const SCHEMA_VERSION: i64 = 3;
 /// Bump when cover or tag extraction changes so cached `Missing` thumbs are queued again.
-pub const TAG_PARSER_VERSION: i64 = 2;
+pub const TAG_PARSER_VERSION: i64 = 3;
 const RECORD_VERSION: u8 = 1;
 
 const META: TableDefinition<&str, &str> = TableDefinition::new("meta");

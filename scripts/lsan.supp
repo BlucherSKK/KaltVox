@@ -1,5 +1,14 @@
-# LeakSanitizer suppressions for headless system audio libraries on Linux CI
+# LeakSanitizer suppressions for headless system audio, GUI, and webview libraries on Linux CI
 leak:libasound
 leak:libjack
 leak:libpulse
 leak:libpipewire
+leak:libglib
+leak:libgobject
+leak:libgio
+leak:libgtk
+leak:libgdk
+leak:libwebkit2gtk
+leak:libdbus
+leak:libfontconfig
+leak:libpango

@@ -43,14 +43,10 @@ pub fn render_rgba(size: u32) -> Option<(u32, u32, Vec<u8>)> {
     Some((size, size, rgba))
 }
 
-/// Builds the window icon for `eframe::ViewportBuilder::with_icon`.
-pub fn window_icon() -> Option<eframe::egui::IconData> {
+/// Builds the window icon for Tauri `WebviewWindowBuilder::icon`.
+pub fn tauri_window_icon() -> Option<tauri::image::Image<'static>> {
     let (width, height, rgba) = render_rgba(128)?;
-    Some(eframe::egui::IconData {
-        rgba,
-        width,
-        height,
-    })
+    Some(tauri::image::Image::new_owned(rgba, width, height))
 }
 
 #[cfg(test)]

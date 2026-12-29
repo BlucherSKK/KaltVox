@@ -2,11 +2,11 @@
 pkgname=kaltvox-bin
 pkgver=__PKGVER__
 pkgrel=1
-pkgdesc='Fast local desktop music player built with Rust and egui (prebuilt binary)'
+pkgdesc='Fast local desktop music player built with Rust and Tauri (prebuilt binary)'
 arch=('x86_64' 'aarch64')
 url='https://github.com/BlucherSKK/KaltVox'
 license=('GPL-3.0-or-later')
-depends=('alsa-lib' 'gcc-libs' 'glibc' 'hicolor-icon-theme')
+depends=('alsa-lib' 'gcc-libs' 'glibc' 'gtk3' 'hicolor-icon-theme' 'webkit2gtk-4.1')
 optdepends=('xdg-desktop-portal: native folder chooser dialog')
 provides=('kaltvox')
 conflicts=('kaltvox')

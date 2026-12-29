@@ -262,25 +262,35 @@ impl SpectrumAnalyzer {
 }
 
 impl Engine {
-    pub fn open() -> Self {
-        let viz = Arc::new(Viz::new());
+    pub fn uninitialized(viz: Arc<Viz>) -> Self {
+        Self {
+            _output: None,
+            player: None,
+            viz,
+            error: None,
+        }
+    }
+
+    pub fn init_device(&mut self) {
+        if self.player.is_some() || self.error.is_some() {
+            return;
+        }
         match DeviceSinkBuilder::open_default_sink() {
             Ok(output) => {
                 let player = Player::connect_new(&output.mixer());
-                Self {
-                    _output: Some(output),
-                    player: Some(player),
-                    viz,
-                    error: None,
-                }
+                self._output = Some(output);
+                self.player = Some(player);
             }
-            Err(e) => Self {
-                _output: None,
-                player: None,
-                viz,
-                error: Some(format!("No audio device: {e}")),
-            },
+            Err(e) => {
+                self.error = Some(format!("No audio device: {e}"));
+            }
         }
+    }
+
+    pub fn open() -> Self {
+        let mut engine = Self::uninitialized(Arc::new(Viz::new()));
+        engine.init_device();
+        engine
     }
 
     pub fn viz(&self) -> Arc<Viz> {
@@ -288,6 +298,7 @@ impl Engine {
     }
 
     pub fn play_file(&mut self, path: &Path) -> Result<(), String> {
+        self.init_device();
         let player = self
             .player
             .as_ref()

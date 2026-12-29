@@ -78,6 +78,67 @@ def badge(status: str) -> str:
     return f'<span class="badge {cls}">{esc(norm)}</span>'
 
 
+def parse_ui_qa(base: pathlib.Path) -> dict[str, Any]:
+    summary_path = find_first(base, "ui-summary.json")
+    log_path = find_first(base, "ui-qa.log")
+    data = read_json(summary_path) if summary_path else None
+    log_txt = read_text(log_path) if log_path else ""
+    if not isinstance(data, dict) and not log_txt:
+        return {
+            "status": "MISSING",
+            "typecheck_exit": None,
+            "bundle_exit": None,
+            "bundle_bytes": 0,
+            "syntax_exit": None,
+            "test_exit": None,
+            "tests_passed": 0,
+            "tests_failed": 0,
+            "ts_files": 0,
+            "ts_max_lines": 0,
+            "log": "",
+        }
+    if not isinstance(data, dict):
+        return {
+            "status": "FAIL",
+            "typecheck_exit": None,
+            "bundle_exit": None,
+            "bundle_bytes": 0,
+            "syntax_exit": None,
+            "test_exit": None,
+            "tests_passed": 0,
+            "tests_failed": 0,
+            "ts_files": 0,
+            "ts_max_lines": 0,
+            "log": log_txt,
+        }
+
+    tc_rc = int(data.get("typecheck_exit", 1))
+    bundle_rc = int(data.get("bundle_exit", 1))
+    syntax_rc = int(data.get("syntax_exit", 1))
+    test_rc = int(data.get("test_exit", 1))
+    tests_failed = int(data.get("tests_failed", 0))
+    ok = (
+        tc_rc == 0
+        and bundle_rc == 0
+        and syntax_rc == 0
+        and test_rc == 0
+        and tests_failed == 0
+    )
+    return {
+        "status": "PASS" if ok else "FAIL",
+        "typecheck_exit": tc_rc,
+        "bundle_exit": bundle_rc,
+        "bundle_bytes": int(data.get("bundle_bytes", 0)),
+        "syntax_exit": syntax_rc,
+        "test_exit": test_rc,
+        "tests_passed": int(data.get("tests_passed", 0)),
+        "tests_failed": tests_failed,
+        "ts_files": int(data.get("ts_files", 0)),
+        "ts_max_lines": int(data.get("ts_max_lines", 0)),
+        "log": log_txt,
+    }
+
+
 def parse_llvm_cov(base: pathlib.Path) -> dict[str, Any]:
     summary_path = find_first(base, "coverage-summary.json")
     full_path = find_first(base, "coverage.json")
@@ -335,13 +396,21 @@ def build_html(
     repo: str,
     sha: str,
     run_url: str,
+    ui_qa: dict[str, Any],
     cov: dict[str, Any],
     fuzz: dict[str, Any],
     asan: dict[str, Any],
     mutants: dict[str, Any],
     miri: dict[str, Any],
 ) -> tuple[str, str]:
-    statuses = [cov["status"], fuzz["status"], asan["status"], mutants["status"], miri["status"]]
+    statuses = [
+        ui_qa["status"],
+        cov["status"],
+        fuzz["status"],
+        asan["status"],
+        mutants["status"],
+        miri["status"],
+    ]
     if "FAIL" in statuses:
         overall = "FAIL"
     elif "MISSING" in statuses or "WARN" in statuses:
@@ -350,6 +419,7 @@ def build_html(
         overall = "PASS"
 
     now = dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    bundle_kb = f"{ui_qa['bundle_bytes'] / 1024.0:.1f} KB" if ui_qa["bundle_bytes"] else "n/a"
     line_cov = f"{cov['totals']['lines']:.1f}%" if "lines" in cov["totals"] else "n/a"
     func_cov = f"{cov['totals']['functions']:.1f}%" if "functions" in cov["totals"] else "n/a"
     reg_cov = f"{cov['totals']['regions']:.1f}%" if "regions" in cov["totals"] else "n/a"
@@ -570,6 +640,11 @@ def build_html(
 
   <div class="cards">
     <div class="card">
+      <h2>TypeScript UI {badge(ui_qa['status'])}</h2>
+      <div class="metric">{ui_qa['tests_passed']} passed</div>
+      <div class="sub">Bundle {esc(bundle_kb)} &middot; {ui_qa['ts_files']} files (max {ui_qa['ts_max_lines']} lines)</div>
+    </div>
+    <div class="card">
       <h2>llvm-cov {badge(cov['status'])}</h2>
       <div class="metric">{esc(line_cov)}</div>
       <div class="sub">Lines &middot; Funcs {esc(func_cov)} &middot; Regions {esc(reg_cov)}</div>
@@ -597,7 +672,22 @@ def build_html(
   </div>
 
   <section>
-    <h2>1. Code Coverage (cargo-llvm-cov) {badge(cov['status'])}</h2>
+    <h2>1. TypeScript UI &amp; esbuild Bundle {badge(ui_qa['status'])}</h2>
+    <table>
+      <thead><tr><th>Check</th><th>Details</th><th>Status</th></tr></thead>
+      <tbody>
+        <tr><td class='mono'>tsc --noEmit</td><td><code>ui/tsconfig.json</code> &amp; <code>ui/tsconfig.test.json</code></td><td>{badge('PASS' if ui_qa['typecheck_exit'] == 0 else ('MISSING' if ui_qa['typecheck_exit'] is None else 'FAIL'))}</td></tr>
+        <tr><td class='mono'>esbuild bundle</td><td>Minified <code>ui/dist/ui.js</code> ({esc(bundle_kb)})</td><td>{badge('PASS' if ui_qa['bundle_exit'] == 0 else ('MISSING' if ui_qa['bundle_exit'] is None else 'FAIL'))}</td></tr>
+        <tr><td class='mono'>node --check</td><td>Syntax validation of minified <code>ui/dist/ui.js</code></td><td>{badge('PASS' if ui_qa['syntax_exit'] == 0 else ('MISSING' if ui_qa['syntax_exit'] is None else 'FAIL'))}</td></tr>
+        <tr><td class='mono'>node --test</td><td>{ui_qa['tests_passed']} passed, {ui_qa['tests_failed']} failed</td><td>{badge('PASS' if ui_qa['test_exit'] == 0 and ui_qa['tests_failed'] == 0 else ('MISSING' if ui_qa['test_exit'] is None else 'FAIL'))}</td></tr>
+        <tr><td class='mono'>Pagination</td><td>{ui_qa['ts_files']} TypeScript source files under <code>ui/src</code> (max {ui_qa['ts_max_lines']} lines)</td><td>{badge('PASS' if ui_qa['ts_files'] > 0 else 'MISSING')}</td></tr>
+      </tbody>
+    </table>
+    <details><summary>TypeScript UI QA log</summary><pre>{esc(ui_qa['log'] or '(no log)')}</pre></details>
+  </section>
+
+  <section>
+    <h2>2. Code Coverage (cargo-llvm-cov) {badge(cov['status'])}</h2>
     <table>
       <thead><tr><th>File</th><th>Line Coverage</th><th>Lines</th><th>Functions</th><th>Regions</th></tr></thead>
       <tbody>{cov_rows}</tbody>
@@ -606,7 +696,7 @@ def build_html(
   </section>
 
   <section>
-    <h2>2. Fuzzing (cargo-fuzz / libFuzzer) {badge(fuzz['status'])}</h2>
+    <h2>3. Fuzzing (cargo-fuzz / libFuzzer) {badge(fuzz['status'])}</h2>
     <table>
       <thead><tr><th>Target</th><th>Duration</th><th>Iterations</th><th>Exec/s</th><th>Cov</th><th>Status</th></tr></thead>
       <tbody>{fuzz_rows}</tbody>
@@ -616,13 +706,14 @@ def build_html(
   </section>
 
   <section>
-    <h2>3. AddressSanitizer &amp; LeakSanitizer {badge(asan['status'])}</h2>
-    <p class="muted">Tests executed under <code>-Z sanitizer=address</code> with <code>LSAN_OPTIONS=suppressions=scripts/lsan.supp</code> (system audio libraries excluded from leak reports).</p>
+    <h2>4. AddressSanitizer &amp; LeakSanitizer {badge(asan['status'])}</h2>
+    <p class="muted">Tests executed under <code>-Z sanitizer=address</code> with <code>LSAN_OPTIONS=suppressions=scripts/lsan.supp</code> (system audio, GTK/GLib, and WebKitGTK libraries excluded from leak reports).</p>
     <details><summary>ASan / LSan log</summary><pre>{esc(asan['log'] or '(no log)')}</pre></details>
   </section>
 
   <section>
-    <h2>4. Mutation Testing (cargo-mutants) {badge(mutants['status'])}</h2>
+    <h2>5. Mutation Testing (cargo-mutants) {badge(mutants['status'])}</h2>
+    <p class="muted">Scoped to core Rust modules: <code>src/audio.rs</code>, <code>src/config.rs</code>, <code>src/icon.rs</code>, <code>src/library.rs</code>, <code>src/player.rs</code>, <code>src/store.rs</code>.</p>
     <p class="sub">Total: {mutants['total']} &middot; Caught: {mutants['caught']} &middot; Missed: {mutants['missed']} &middot; Timeout: {mutants['timeout']} &middot; Unviable: {mutants['unviable']}</p>
     <table>
       <thead><tr><th>Location</th><th>Function</th><th>Missed Replacement</th></tr></thead>
@@ -633,9 +724,9 @@ def build_html(
   </section>
 
   <section>
-    <h2>5. Miri (Undefined Behavior Check) {badge(miri['status'])}</h2>
-    <p class="muted">Pure-Rust unit tests checked under Miri: <code>config::tests</code>, <code>audio::tests</code>, <code>library::tests::m3u_roundtrip</code>, <code>library::tests::new_playlist</code>, <code>library::tests::delete_playlist</code>, <code>ui::tests::ascii_donut</code>, <code>ui::tests::scan_layout</code>, <code>ui::tests::resample_and_blur_cover</code>.</p>
-    <p class="muted">Excluded (native FFI / OS threads / audio hardware): <code>store::tests</code> (rusqlite C library), <code>library::tests::tiff_cover*</code>/<code>cover_fallback*</code>/<code>corrupt_embedded*</code>, <code>player::tests</code> (rodio/ALSA &amp; SQLite).</p>
+    <h2>6. Miri (Undefined Behavior Check) {badge(miri['status'])}</h2>
+    <p class="muted">Pure-Rust unit tests checked under Miri (<code>-Zmiri-disable-isolation</code>): <code>config::tests</code>, <code>audio::tests</code>, <code>backend::tests</code>, <code>library::tests::m3u_roundtrip</code>, <code>library::tests::new_playlist</code>, <code>library::tests::delete_playlist</code>, <code>player::tests::lru_map_evicts_least_recently_used</code>.</p>
+    <p class="muted">Excluded (native FFI / OS threads / audio hardware / DB file locks): <code>store::tests</code> (<code>redb</code> file-locking &amp; background workers), <code>library::tests::tiff_cover*</code>/<code>cover_fallback*</code>/<code>corrupt_embedded*</code>/<code>sibling_audio_cover*</code>, <code>player::tests</code> (rodio/ALSA &amp; <code>redb</code>), Tauri/GTK runtime glue.</p>
     <details><summary>Miri log</summary><pre>{esc(miri['log'] or '(no log)')}</pre></details>
   </section>
 
@@ -649,6 +740,7 @@ def build_html(
         f"## KaltVox Nightly QA Report ({overall})\n\n"
         f"| Check | Status | Key Metric |\n"
         f"| --- | --- | --- |\n"
+        f"| `TypeScript UI` | {ui_qa['status']} | {ui_qa['tests_passed']} passed, {ui_qa['tests_failed']} failed, bundle {bundle_kb}, {ui_qa['ts_files']} files |\n"
         f"| `llvm-cov` | {cov['status']} | Lines: {line_cov}, Funcs: {func_cov}, Regions: {reg_cov} |\n"
         f"| `cargo-fuzz` | {fuzz['status']} | {fuzz['total_crashes']} crashes, {fuzz['total_runs']:,} iterations |\n"
         f"| `ASan / LSan` | {asan['status']} | {asan['passed']} passed, {asan['failed']} failed (exit={asan['exit_code']}) |\n"
@@ -669,6 +761,7 @@ def main() -> int:
     args = parser.parse_args()
 
     inp = args.input_dir
+    ui_qa = parse_ui_qa(inp / "ui-qa" if (inp / "ui-qa").exists() else inp)
     cov = parse_llvm_cov(inp / "llvm-cov" if (inp / "llvm-cov").exists() else inp)
     fuzz = parse_fuzz(inp / "cargo-fuzz" if (inp / "cargo-fuzz").exists() else inp)
     asan = parse_simple_check(
@@ -683,7 +776,9 @@ def main() -> int:
         "miri.exit",
     )
 
-    page, summary_md = build_html(args.repo, args.sha, args.run_url, cov, fuzz, asan, mutants, miri)
+    page, summary_md = build_html(
+        args.repo, args.sha, args.run_url, ui_qa, cov, fuzz, asan, mutants, miri
+    )
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(page, encoding="utf-8")
     if args.summary_md:

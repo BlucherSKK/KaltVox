@@ -26,6 +26,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const DEFAULT_XML: &str = include_str!("default_config.xml");
+pub const DEFAULT_UI_JS: &str = include_str!(concat!(env!("OUT_DIR"), "/default_ui.js"));
 
 const PROP_ORDER: &[&str] = &[
     "title",
@@ -74,6 +75,7 @@ pub struct Config {
     pub music_dir: Option<PathBuf>,
     pub volume: f32,
     pub last_playlist: Option<String>,
+    pub language: Option<String>,
     pub window_width: f32,
     pub window_height: f32,
     pub thumb_size: f32,
@@ -126,6 +128,54 @@ pub fn config_path() -> PathBuf {
             let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
             PathBuf::from(home).join(".config").join("kaltvox").join("config.xml")
         }
+    }
+}
+
+pub fn ui_js_path() -> PathBuf {
+    if cfg!(feature = "testui") {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui").join("dist").join("ui.js")
+    } else {
+        config_path().parent().map(|dir| dir.join("ui.js")).unwrap_or_else(|| PathBuf::from("ui.js"))
+    }
+}
+
+pub fn ensure_ui_js() -> Result<PathBuf, String> {
+    let path = ui_js_path();
+    if cfg!(feature = "testui") {
+        return Ok(path);
+    }
+    if !path.exists() && !DEFAULT_UI_JS.is_empty() {
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+        }
+        fs::write(&path, DEFAULT_UI_JS)
+            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    }
+    Ok(path)
+}
+
+pub fn load_ui_js() -> Result<String, String> {
+    let path = ui_js_path();
+    match fs::read_to_string(&path) {
+        Ok(js) => Ok(js),
+        Err(error) if cfg!(feature = "testui") => Err(format!(
+            "cannot read {}: {error}. Run ./scripts/build-ui.sh or ./run.sh first.",
+            path.display()
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if DEFAULT_UI_JS.is_empty() {
+                return Err(format!("cannot read {}: {error}", path.display()));
+            }
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+            }
+            fs::write(&path, DEFAULT_UI_JS)
+                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            Ok(DEFAULT_UI_JS.to_string())
+        }
+        Err(error) => Err(format!("cannot read {}: {error}", path.display())),
     }
 }
 
@@ -195,6 +245,7 @@ impl Config {
         );
         push_text(&mut out, "volume", &fmt_num(self.volume), 2);
         push_text(&mut out, "lastPlaylist", self.last_playlist.as_deref().unwrap_or(""), 2);
+        push_text(&mut out, "language", self.language.as_deref().unwrap_or(""), 2);
         push_text(&mut out, "windowWidth", &fmt_num(self.window_width), 2);
         push_text(&mut out, "windowHeight", &fmt_num(self.window_height), 2);
         push_text(&mut out, "thumbSize", &fmt_num(self.thumb_size), 2);
@@ -229,6 +280,7 @@ fn broken(path: PathBuf, error: String) -> Config {
         music_dir: None,
         volume: 0.8,
         last_playlist: None,
+        language: None,
         window_width: 1280.0,
         window_height: 760.0,
         thumb_size: 36.0,
@@ -294,6 +346,7 @@ fn parse_document(text: &str) -> Result<Config, String> {
         music_dir: None,
         volume: 0.8,
         last_playlist: None,
+        language: None,
         window_width: 1280.0,
         window_height: 760.0,
         thumb_size: 36.0,
@@ -333,6 +386,13 @@ fn apply_tree(cfg: &mut Config, text: &str) -> Result<(), String> {
                     }
                     "lastPlaylist" => {
                         cfg.last_playlist = if value.is_empty() {
+                            None
+                        } else {
+                            Some(value.to_string())
+                        };
+                    }
+                    "language" => {
+                        cfg.language = if value.is_empty() || value.eq_ignore_ascii_case("auto") {
                             None
                         } else {
                             Some(value.to_string())
@@ -667,6 +727,7 @@ mod tests {
         cfg.music_dir = Some(PathBuf::from("/music/library"));
         cfg.volume = 0.42;
         cfg.last_playlist = Some("Night & Bus".into());
+        cfg.language = Some("de".into());
         cfg.window_width = 1400.0;
         cfg.window_height = 800.0;
         cfg.thumb_size = 52.0;
@@ -675,6 +736,7 @@ mod tests {
         assert_eq!(again.music_dir, cfg.music_dir);
         assert!((again.volume - 0.42).abs() < 0.001);
         assert_eq!(again.last_playlist.as_deref(), Some("Night & Bus"));
+        assert_eq!(again.language.as_deref(), Some("de"));
         assert_eq!(again.window_width, 1400.0);
         assert_eq!(again.window_height, 800.0);
         assert!((again.thumb_size - 52.0).abs() < 0.01);
@@ -691,5 +753,14 @@ mod tests {
         assert!((cfg.thumb_blur - 0.5).abs() < 0.001);
         assert!(cfg.music_dir.is_none());
         assert!(cfg.last_playlist.is_none());
+    }
+
+    #[test]
+    fn ui_js_path_targets_expected_location() {
+        let path = ui_js_path();
+        assert_eq!(path.file_name().and_then(|n| n.to_str()), Some("ui.js"));
+        if !cfg!(feature = "testui") {
+            assert_eq!(path.parent(), config_path().parent());
+        }
     }
 }

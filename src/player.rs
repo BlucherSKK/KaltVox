@@ -16,7 +16,7 @@
 // You should have received a copy of the GNU General Public License
 // along with KaltVox. If not, see <https://www.gnu.org/licenses/>.
 
-//! Playback and the music library. The egui shell calls these methods directly.
+//! Playback and the music library. Driven by the backend actor thread for the Tauri shell.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -109,12 +109,22 @@ pub(crate) enum PlaylistMembership {
     All,
 }
 
+struct BootstrapLoaded {
+    store: Result<Store, String>,
+    library: Option<Library>,
+    dir: Option<PathBuf>,
+    status: String,
+}
+
 pub struct Player {
     pub config: Config,
     engine: Engine,
+    engine_inited: bool,
     library: Option<Library>,
     library_generation: u64,
     store: Option<Store>,
+    boot_rx: Option<Receiver<BootstrapLoaded>>,
+    boot_join: Option<JoinHandle<()>>,
     scan: Option<Receiver<SyncEvent>>,
     scan_join: Option<JoinHandle<()>>,
     scan_progress: Option<(usize, usize)>,
@@ -131,6 +141,7 @@ pub struct Player {
     last_prioritized: HashSet<String>,
     cover_generation: u64,
     invalidated_covers: Vec<String>,
+    ready_covers: Vec<String>,
     selected: Option<usize>,
     sidebar: Vec<usize>,
     play_origin: Vec<usize>,
@@ -146,16 +157,36 @@ impl Player {
         let engine = Engine::open();
         engine.set_volume(config.volume);
         let status = engine.error.clone().unwrap_or_default();
+        Self::with_engine(config, engine, true, false, status)
+    }
+
+    pub fn new_deferred(config: Config, viz: Arc<crate::audio::Viz>) -> Self {
+        let engine = Engine::uninitialized(viz);
+        let library_ready =
+            config.music_dir.is_none() && crate::backend::donut_test_mode().is_empty();
+        Self::with_engine(config, engine, false, library_ready, String::new())
+    }
+
+    fn with_engine(
+        config: Config,
+        engine: Engine,
+        engine_inited: bool,
+        library_ready: bool,
+        status: String,
+    ) -> Self {
         Self {
             config,
             engine,
+            engine_inited,
             library: None,
             library_generation: 0,
             store: None,
+            boot_rx: None,
+            boot_join: None,
             scan: None,
             scan_join: None,
             scan_progress: None,
-            library_ready: false,
+            library_ready,
             notify: Arc::new(|| {}),
             thumb_cmd: None,
             thumb_rx: None,
@@ -168,6 +199,7 @@ impl Player {
             last_prioritized: HashSet::new(),
             cover_generation: 0,
             invalidated_covers: Vec::new(),
+            ready_covers: Vec::new(),
             selected: None,
             sidebar: Vec::new(),
             play_origin: Vec::new(),
@@ -179,8 +211,68 @@ impl Player {
         }
     }
 
+    pub(crate) fn ensure_engine(&mut self) {
+        if self.engine_inited {
+            return;
+        }
+        self.engine.init_device();
+        self.engine.set_volume(self.config.volume);
+        if self.status.is_empty() {
+            if let Some(err) = &self.engine.error {
+                self.status = err.clone();
+            }
+        }
+        self.engine_inited = true;
+    }
+
     pub fn set_notify(&mut self, notify: Arc<dyn Fn() + Send + Sync>) {
         self.notify = notify;
+    }
+
+    fn stop_boot_worker(&mut self) {
+        self.boot_rx = None;
+        if let Some(handle) = self.boot_join.take() {
+            let _ = handle.join();
+        }
+    }
+
+    pub fn bootstrap_async(&mut self) {
+        self.stop_boot_worker();
+        let dir = self.config.music_dir.clone();
+        let db_path = config::database_path();
+        let notify = Arc::clone(&self.notify);
+        let (tx, rx) = mpsc::channel();
+        self.boot_rx = Some(rx);
+        self.library_ready = dir.is_none();
+        self.boot_join = Some(std::thread::spawn(move || {
+            let mut status = String::new();
+            let mut library = None;
+            let store = Store::open(&db_path);
+            if let Ok(store_ref) = store.as_ref() {
+                if let Some(dir_ref) = dir.as_ref() {
+                    match store_ref.music_dir() {
+                        Ok(Some(saved)) if saved != *dir_ref => {
+                            if let Err(error) = store_ref.clear_library() {
+                                status = error;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(error) => status = error,
+                    }
+                    match store_ref.load(dir_ref) {
+                        Ok(lib) => library = Some(lib),
+                        Err(error) => status = error,
+                    }
+                }
+            }
+            let _ = tx.send(BootstrapLoaded {
+                store,
+                library,
+                dir,
+                status,
+            });
+            notify();
+        }));
     }
 
     pub fn bootstrap(&mut self) {
@@ -233,6 +325,7 @@ impl Player {
         self.frame_request_set.clear();
         self.last_prioritized.clear();
         self.invalidated_covers.clear();
+        self.ready_covers.clear();
         self.cover_generation = self.cover_generation.wrapping_add(1);
         self.thumb_cmd = None;
         self.thumb_rx = None;
@@ -276,6 +369,45 @@ impl Player {
 
     pub fn poll(&mut self) -> bool {
         let mut changed = false;
+        let mut boot_loaded = None;
+        let mut boot_disconnected = false;
+        if let Some(rx) = self.boot_rx.as_ref() {
+            match rx.try_recv() {
+                Ok(loaded) => boot_loaded = Some(loaded),
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => boot_disconnected = true,
+            }
+        }
+        if let Some(loaded) = boot_loaded {
+            self.stop_boot_worker();
+            if !loaded.status.is_empty() {
+                self.status = loaded.status;
+            }
+            match loaded.store {
+                Ok(store) => {
+                    self.store = Some(store);
+                    if let Some(lib) = loaded.library {
+                        self.library = Some(lib);
+                        self.library_generation = self.library_generation.wrapping_add(1);
+                        self.restore_selection();
+                    }
+                    if let Some(dir) = loaded.dir {
+                        self.start_diff(dir);
+                    } else {
+                        self.library_ready = true;
+                    }
+                }
+                Err(error) => {
+                    self.status = error;
+                    self.library_ready = true;
+                }
+            }
+            changed = true;
+        } else if boot_disconnected {
+            self.stop_boot_worker();
+            self.library_ready = true;
+            changed = true;
+        }
         let mut done = false;
         let mut patches = Vec::new();
         let mut backfill = Vec::new();
@@ -301,7 +433,11 @@ impl Player {
                     }
                     Err(TryRecvError::Empty) => break,
                     Err(TryRecvError::Disconnected) => {
-                        self.status = "Library sync stopped".into();
+                        self.status = crate::i18n::tr(
+                            crate::i18n::resolve_lang(self.config.language.as_deref()),
+                            "status_sync_stopped",
+                        )
+                        .to_string();
                         done = true;
                         break;
                     }
@@ -332,6 +468,7 @@ impl Player {
                         }
                         self.thumb_pending.remove(&path);
                         self.last_prioritized.remove(&path);
+                        self.ready_covers.push(path);
                         changed = true;
                     }
                     Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
@@ -537,6 +674,50 @@ impl Player {
         std::mem::take(&mut self.invalidated_covers)
     }
 
+    pub(crate) fn take_ready_covers(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.ready_covers)
+    }
+
+    pub(crate) fn viz(&self) -> Arc<crate::audio::Viz> {
+        self.engine.viz()
+    }
+
+    pub(crate) fn cover_for_track_index(&mut self, index: usize) -> Option<(PathBuf, CachedThumb)> {
+        let path = self.library.as_ref()?.tracks.get(index)?.path.clone();
+        let result = self.thumbnail(&path);
+        if matches!(result, CachedThumb::Pending) {
+            self.request_thumb(&path);
+            self.flush_thumb_requests();
+        }
+        Some((path, result))
+    }
+
+    pub(crate) fn play_library_track(&mut self, index: usize) {
+        let Some(lib) = self.library.as_ref() else {
+            return;
+        };
+        let Some(track) = lib.tracks.get(index) else {
+            return;
+        };
+        let target_artist = track.artist.as_str();
+        let target_album = track.album.as_str();
+        let indices: Vec<usize> = lib
+            .tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.artist == target_artist && item.album == target_album)
+            .map(|(idx, _)| idx)
+            .collect();
+        self.play_indices(&indices, index);
+    }
+
+    pub(crate) fn save_window_and_config(&mut self, width: Option<f32>, height: Option<f32>) {
+        if let (Some(w), Some(h)) = (width, height) {
+            self.remember_window(w, h);
+        }
+        self.save();
+    }
+
     pub(crate) fn is_playing(&self) -> bool {
         self.playing && !self.engine.is_paused() && !self.engine.empty()
     }
@@ -599,7 +780,11 @@ impl Player {
         if !changed {
             return;
         }
+        self.stop_boot_worker();
         if let Some(dir) = new_music {
+            if self.store.is_none() {
+                self.store = Store::open(&config::database_path()).ok();
+            }
             if let Some(store) = &self.store {
                 if let Err(error) = store.clear_library().and_then(|_| store.set_music_dir(&dir)) {
                     self.status = error;
@@ -658,6 +843,18 @@ impl Player {
         }
     }
 
+    pub(crate) fn set_language(&mut self, language: Option<String>) {
+        self.config.language = language.and_then(|raw| {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+                None
+            } else {
+                crate::i18n::parse_locale(trimmed).map(ToOwned::to_owned)
+            }
+        });
+        crate::i18n::set_active_lang(self.config.language.as_deref());
+    }
+
     pub(crate) fn delete_database(&mut self) {
         self.engine.stop();
         self.playing = false;
@@ -666,6 +863,7 @@ impl Player {
         self.play_origin.clear();
         self.sidebar.clear();
         self.selected = None;
+        self.stop_boot_worker();
         self.stop_scan_worker();
         self.scan_progress = None;
         self.restart_thumb_worker(None);
@@ -711,7 +909,11 @@ impl Player {
 
     pub(crate) fn create_playlist(&mut self, name: &str) {
         let Some(lib) = self.library.as_mut() else {
-            self.status = "Choose a music folder first".into();
+            self.status = crate::i18n::tr(
+                crate::i18n::resolve_lang(self.config.language.as_deref()),
+                "status_choose_music_folder",
+            )
+            .to_string();
             return;
         };
         let created = match library::create_playlist(&lib.root, name) {
@@ -739,11 +941,19 @@ impl Player {
 
     pub(crate) fn add_playing(&mut self) {
         let Some(track) = self.playing_index else {
-            self.status = "Nothing is playing".into();
+            self.status = crate::i18n::tr(
+                crate::i18n::resolve_lang(self.config.language.as_deref()),
+                "status_nothing_playing",
+            )
+            .to_string();
             return;
         };
         let Some(index) = self.selected else {
-            self.status = "Select a playlist first".into();
+            self.status = crate::i18n::tr(
+                crate::i18n::resolve_lang(self.config.language.as_deref()),
+                "status_select_playlist_first",
+            )
+            .to_string();
             return;
         };
         let saved = {
@@ -990,7 +1200,13 @@ impl Player {
             .as_ref()
             .and_then(|lib| lib.tracks.get(track_index))
             .map(|track| track.path.clone())
-            .ok_or_else(|| "Трек не найден в библиотеке.".to_string())?;
+            .ok_or_else(|| {
+                crate::i18n::tr(
+                    crate::i18n::resolve_lang(self.config.language.as_deref()),
+                    "err_track_not_found",
+                )
+                .to_string()
+            })?;
         let updated = library::write_track_metadata(&path, meta, cover)?;
         let stamp = library::file_stamp(&path)?;
         let new_thumb = match cover {
@@ -1276,7 +1492,11 @@ impl Player {
         self.library_generation = self.library_generation.wrapping_add(1);
         self.sync_sidebar();
         self.status = if count == 0 {
-            "No audio files in that folder".into()
+            crate::i18n::tr(
+                crate::i18n::resolve_lang(self.config.language.as_deref()),
+                "status_no_audio_files",
+            )
+            .to_string()
         } else {
             String::new()
         };
@@ -1312,7 +1532,11 @@ impl Player {
             true
         } else if self.started.elapsed() > Duration::from_millis(700) {
             self.playing = false;
-            self.status = "Playback produced no audio".into();
+            self.status = crate::i18n::tr(
+                crate::i18n::resolve_lang(self.config.language.as_deref()),
+                "status_no_audio_produced",
+            )
+            .to_string();
             true
         } else {
             false
@@ -1343,7 +1567,12 @@ impl Player {
                 self.heard = false;
                 self.started = Instant::now();
                 self.engine.set_volume(self.config.volume);
-                if self.status == "Playback produced no audio" {
+                if self.status
+                    == crate::i18n::tr(
+                        crate::i18n::resolve_lang(self.config.language.as_deref()),
+                        "status_no_audio_produced",
+                    )
+                {
                     self.status.clear();
                 }
             }

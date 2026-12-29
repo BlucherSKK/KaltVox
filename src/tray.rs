@@ -18,9 +18,7 @@
 
 //! Linux StatusNotifierItem system tray integration.
 
-use std::sync::mpsc::Receiver;
-
-use eframe::egui;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayCommand {
@@ -33,15 +31,20 @@ pub enum TrayCommand {
 
 #[cfg(target_os = "linux")]
 mod linux {
-    use std::sync::mpsc::Sender;
+    use std::sync::Arc;
 
-    use eframe::egui;
     use ksni::blocking::TrayMethods;
 
     use super::TrayCommand;
 
     pub struct TrayHandle {
         handle: ksni::blocking::Handle<KaltVoxTray>,
+    }
+
+    impl TrayHandle {
+        pub fn refresh(&self) {
+            let _ = self.handle.update(|_| {});
+        }
     }
 
     impl Drop for TrayHandle {
@@ -52,14 +55,12 @@ mod linux {
 
     struct KaltVoxTray {
         icons: Vec<ksni::Icon>,
-        tx: Sender<TrayCommand>,
-        ctx: egui::Context,
+        on_command: Arc<dyn Fn(TrayCommand) + Send + Sync>,
     }
 
     impl KaltVoxTray {
         fn send(&self, cmd: TrayCommand) {
-            let _ = self.tx.send(cmd);
-            self.ctx.request_repaint();
+            (self.on_command)(cmd);
         }
     }
 
@@ -86,35 +87,36 @@ mod linux {
 
         fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
             use ksni::menu::StandardItem;
+            let lang = crate::i18n::active_lang();
             vec![
                 StandardItem {
-                    label: "Show KaltVox".into(),
+                    label: crate::i18n::tr(lang, "tray_show").into(),
                     activate: Box::new(|this: &mut Self, _| this.send(TrayCommand::ShowOrFocus)),
                     ..Default::default()
                 }
                 .into(),
                 ksni::MenuItem::Separator,
                 StandardItem {
-                    label: "Play / Pause".into(),
+                    label: crate::i18n::tr(lang, "tray_play_pause").into(),
                     activate: Box::new(|this: &mut Self, _| this.send(TrayCommand::PlayPause)),
                     ..Default::default()
                 }
                 .into(),
                 StandardItem {
-                    label: "Previous".into(),
+                    label: crate::i18n::tr(lang, "tray_prev").into(),
                     activate: Box::new(|this: &mut Self, _| this.send(TrayCommand::Prev)),
                     ..Default::default()
                 }
                 .into(),
                 StandardItem {
-                    label: "Next".into(),
+                    label: crate::i18n::tr(lang, "tray_next").into(),
                     activate: Box::new(|this: &mut Self, _| this.send(TrayCommand::Next)),
                     ..Default::default()
                 }
                 .into(),
                 ksni::MenuItem::Separator,
                 StandardItem {
-                    label: "Quit".into(),
+                    label: crate::i18n::tr(lang, "tray_quit").into(),
                     icon_name: "application-exit".into(),
                     activate: Box::new(|this: &mut Self, _| this.send(TrayCommand::Quit)),
                     ..Default::default()
@@ -141,19 +143,14 @@ mod linux {
         icons
     }
 
-    pub fn spawn(
-        ctx: egui::Context,
-    ) -> (Option<TrayHandle>, std::sync::mpsc::Receiver<TrayCommand>) {
-        let (tx, rx) = std::sync::mpsc::channel();
+    pub fn spawn(on_command: Arc<dyn Fn(TrayCommand) + Send + Sync>) -> Option<TrayHandle> {
         let tray = KaltVoxTray {
             icons: build_icons(),
-            tx,
-            ctx,
+            on_command,
         };
-        let handle = tray.assume_sni_available(true).spawn().ok().map(|handle| TrayHandle {
+        tray.assume_sni_available(true).spawn().ok().map(|handle| TrayHandle {
             handle,
-        });
-        (handle, rx)
+        })
     }
 }
 
@@ -163,15 +160,35 @@ pub use linux::TrayHandle;
 #[cfg(not(target_os = "linux"))]
 pub struct TrayHandle;
 
-pub fn spawn(ctx: egui::Context) -> (Option<TrayHandle>, Receiver<TrayCommand>) {
+#[cfg(not(target_os = "linux"))]
+impl TrayHandle {
+    pub fn refresh(&self) {}
+}
+
+pub struct TrayState(std::sync::Mutex<Option<TrayHandle>>);
+
+impl TrayState {
+    pub fn new(handle: Option<TrayHandle>) -> Self {
+        Self(std::sync::Mutex::new(handle))
+    }
+
+    pub fn refresh(&self) {
+        if let Ok(guard) = self.0.lock() {
+            if let Some(handle) = guard.as_ref() {
+                handle.refresh();
+            }
+        }
+    }
+}
+
+pub fn spawn(on_command: Arc<dyn Fn(TrayCommand) + Send + Sync>) -> Option<TrayHandle> {
     #[cfg(target_os = "linux")]
     {
-        linux::spawn(ctx)
+        linux::spawn(on_command)
     }
     #[cfg(not(target_os = "linux"))]
     {
-        let _ = ctx;
-        let (_tx, rx) = std::sync::mpsc::channel();
-        (None, rx)
+        let _ = on_command;
+        None
     }
 }

@@ -19,10 +19,12 @@
 //! KaltVox local music player library crate.
 
 pub mod audio;
+pub mod backend;
+pub mod commands;
 pub mod config;
+pub mod i18n;
 pub mod icon;
 pub mod library;
 pub mod player;
 pub mod store;
 pub mod tray;
-pub mod ui;

@@ -2,12 +2,12 @@
 pkgname=kaltvox
 pkgver=__PKGVER__
 pkgrel=1
-pkgdesc='Fast local desktop music player built with Rust and egui'
+pkgdesc='Fast local desktop music player built with Rust and Tauri'
 arch=('x86_64' 'aarch64')
 url='https://github.com/BlucherSKK/KaltVox'
 license=('GPL-3.0-or-later')
-depends=('alsa-lib' 'gcc-libs' 'glibc' 'hicolor-icon-theme')
-makedepends=('cargo' 'pkgconf')
+depends=('alsa-lib' 'gcc-libs' 'glibc' 'gtk3' 'hicolor-icon-theme' 'webkit2gtk-4.1')
+makedepends=('cargo' 'esbuild' 'pkgconf')
 optdepends=('xdg-desktop-portal: native folder chooser dialog')
 provides=('kaltvox')
 conflicts=('kaltvox-bin')
@@ -24,6 +24,7 @@ build() {
     cd "KaltVox-${pkgver}"
     export RUSTUP_TOOLCHAIN=stable
     export CARGO_TARGET_DIR=target
+    ./scripts/build-ui.sh
     cargo build --frozen --release
 }
 

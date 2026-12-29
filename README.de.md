@@ -6,7 +6,7 @@
 
 # KaltVox
 
-**KaltVox** ist ein schneller, lokaler Desktop-Musikplayer im industriellen Stil, entwickelt in Rust mit `eframe`/`egui`, `rodio`, `lofty` und `redb`.
+**KaltVox** ist ein schneller, lokaler Desktop-Musikplayer im industriellen Stil, entwickelt in **Rust** mit **Tauri v2**, einem modularen **TypeScript-UI** (per **esbuild** in eine einzelne minifizierte `ui.js` gebündelt), `rodio`, `lofty` und `redb`.
 
 ## Funktionen
 
@@ -44,30 +44,40 @@ paru -S kaltvox
 Systemabhängigkeiten unter Linux (Debian/Ubuntu):
 
 ```bash
-sudo apt-get install libasound2-dev pkg-config
+sudo apt-get install libasound2-dev libwebkit2gtk-4.1-dev libgtk-3-dev pkg-config esbuild
 ```
 
-Kompilieren und starten:
+Minifiziertes UI (`ui/dist/ui.js`) bauen und starten:
 
 ```bash
+./scripts/build-ui.sh        # mit --check wird zuvor tsc ausgeführt
 cargo build --release --locked
 cargo run --release
 ```
 
+Für die Entwicklung baut `./run.sh` das modulare TypeScript-Frontend unter `ui/src/` mit `esbuild` zu `ui/dist/ui.js` und startet die Anwendung mit `--features testui` (weitere `--features`-Angaben werden übernommen):
+
+```bash
+./run.sh
+./run.sh --features test_donat_scan
+```
+
 ### Entwicklungs-Features (Cargo)
 
-- `testui` — nutzt lokale Dateien `example/config.xml` und `example/library.redb` statt des Benutzerverzeichnisses.
+- `testui` — lädt lokale Dateien `example/config.xml`, `example/library.redb` und `ui/dist/ui.js` direkt von der Festplatte statt aus dem Benutzerverzeichnis.
 - `test_donat_scan` — zeigt die Scan-Animation (ASCII-Torus) mit simuliertem Fortschritt.
 - `test_donat_read_cache` — zeigt die Cache-Lese-Animation mit unbestimmtem Fortschrittsbalken.
 
 ```bash
-cargo run --features "testui test_donat_scan"
+./run.sh --features test_donat_scan
 ```
 
-## Konfiguration
+## Konfiguration & UI-Bundle (`ui.js`)
 
-- **Unix (Linux / macOS)**: `~/.config/kaltvox/config.xml` (Cache: `~/.config/kaltvox/library.redb`)
-- **Windows**: `%APPDATA%\kaltvox\config.xml` (Cache: `%APPDATA%\kaltvox\library.redb`)
+- **Unix (Linux / macOS)**: `~/.config/kaltvox/config.xml`, `~/.config/kaltvox/ui.js`, `~/.config/kaltvox/library.redb`
+- **Windows**: `%APPDATA%\kaltvox\config.xml`, `%APPDATA%\kaltvox\ui.js`, `%APPDATA%\kaltvox\library.redb`
+
+Bei Client-Builds liegt die minifizierte `ui.js` direkt neben `config.xml` und `library.redb` und wird zur Laufzeit geladen. Fehlt `ui.js` beim ersten Start, schreibt KaltVox automatisch das eingebettete Standard-Bundle dorthin (löschen, um es neu zu erzeugen). Die TypeScript-Quellen sind sauber auf Module unter `ui/src/` verteilt (`api.ts`, `state.ts`, `layout.ts`, `styles.ts`, `components/*.ts`).
 
 Die Standard-Unschärfe für Miniaturansichten bei der Erstinstallation beträgt `0.5 px` (`<thumbBlur>0.5</thumbBlur>`). Die Standardvorlage liegt in `src/default_config.xml`.
 
@@ -85,7 +95,7 @@ Beide GitHub-Actions-Workflows werden **ausschließlich** über `workflow_dispat
      - `AUR_USERNAME`
      - `AUR_EMAIL`
 2. **`Nightly QA` (`.github/workflows/qa-nightly.yml`)**
-   - Führt `cargo-llvm-cov`, `cargo-fuzz` (`fuzz_config`, `fuzz_m3u`, `fuzz_spectrum`), `ASan/LSan`, `cargo-mutants` und `Miri` aus.
+   - Führt **TypeScript-UI-QA** (`tsc --noEmit`, minifiziertes `esbuild`-Bundle + `node --check`, `node --test` über `./scripts/test-ui.sh`), `cargo-llvm-cov`, `cargo-fuzz` (`fuzz_config`, `fuzz_m3u`, `fuzz_spectrum`), `ASan/LSan`, `cargo-mutants` (Rust-Kernmodule) und `Miri` aus.
    - Fasst alle Ergebnisse in einer einzigen eigenständigen HTML-Datei (`qa-report.html`) zusammen.
 
 ## Lizenz

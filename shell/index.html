@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>KaltVox</title>
+  <style>
+    html, body, #app {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: #1e1a16;
+      color: #f3e6d0;
+      font-family: "Inter", "Segoe UI", system-ui, sans-serif;
+    }
+    .kv-boot-error {
+      box-sizing: border-box;
+      width: 100%;
+      height: 100%;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      padding: 32px;
+      text-align: center;
+      gap: 10px;
+    }
+    .kv-boot-error h1 {
+      margin: 0;
+      font-size: 18px;
+      color: #ffb143;
+      letter-spacing: 0.04em;
+    }
+    .kv-boot-error pre {
+      margin: 0;
+      padding: 12px 16px;
+      background: #16120e;
+      border: 1px solid #120e0b;
+      color: #e85d4c;
+      font-size: 13px;
+      max-width: 720px;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+  </style>
+</head>
+<body>
+  <div id="app"></div>
+  <script>
+    (function () {
+      function showWindow() {
+        try {
+          var t = window.__TAURI__;
+          if (t && t.webviewWindow && t.webviewWindow.getCurrentWebviewWindow) {
+            t.webviewWindow.getCurrentWebviewWindow().show();
+          }
+        } catch (_) {}
+      }
+      var origin = window.__KALTVOX_ORIGIN__ || "kaltvox://localhost";
+      var src = origin.replace(/\/+$/, "") + "/ui.js?v=" + Date.now();
+      var script = document.createElement("script");
+      script.src = src;
+      script.onerror = function () {
+        var root = document.getElementById("app");
+        if (root) {
+          root.innerHTML =
+            '<div class="kv-boot-error">' +
+            '<h1>KaltVox UI failed to load</h1>' +
+            '<pre>Could not load ' + src + '</pre>' +
+            '</div>';
+        }
+        showWindow();
+      };
+      document.body.appendChild(script);
+      setTimeout(showWindow, 1500);
+    })();
+  </script>
+</body>
+</html>

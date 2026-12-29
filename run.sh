@@ -19,4 +19,29 @@
 
 set -euo pipefail
 cd "$(dirname "$0")"
-exec cargo run "$@"
+
+./scripts/build-ui.sh
+
+features="testui"
+cargo_args=()
+while [ "$#" -gt 0 ]; do
+    case "$1" in
+        --features)
+            shift
+            if [ "$#" -eq 0 ]; then
+                echo "error: --features requires an argument" >&2
+                exit 1
+            fi
+            features="${features} $1"
+            ;;
+        --features=*)
+            features="${features} ${1#--features=}"
+            ;;
+        *)
+            cargo_args+=("$1")
+            ;;
+    esac
+    shift
+done
+
+exec cargo run --features "${features}" "${cargo_args[@]}"
