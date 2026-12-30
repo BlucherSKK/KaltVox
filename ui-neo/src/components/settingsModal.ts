@@ -19,7 +19,6 @@ export class SettingsModalComponent {
   private langDraft = "";
   private accentDraft = "";
   private rpcDraft = false;
-  private rpcIdDraft = "";
 
   constructor(store: NeoStore) {
     this.store = store;
@@ -39,7 +38,6 @@ export class SettingsModalComponent {
       language: this.store.config.language,
       accentColor: this.store.config.accentColor ?? null,
       discordRpc: this.store.config.discordRpc,
-      discordClientId: this.store.config.discordClientId,
     };
     this.musicDraft = snap.musicDir ?? "";
     this.sizeDraft = Math.round(snap.thumbSize);
@@ -47,7 +45,6 @@ export class SettingsModalComponent {
     this.langDraft = snap.language ?? "";
     this.accentDraft = snap.accentColor ?? "";
     this.rpcDraft = snap.discordRpc;
-    this.rpcIdDraft = snap.discordClientId;
 
     const scrim = document.createElement("div");
     scrim.className = "neo-scrim";
@@ -275,8 +272,7 @@ export class SettingsModalComponent {
         this.blurDraft,
         this.langDraft || null,
         this.accentDraft || null,
-        this.rpcDraft,
-        this.rpcIdDraft
+        this.rpcDraft
       );
       this.store.closeSettings();
       this.destroy();
@@ -425,27 +421,7 @@ export class SettingsModalComponent {
       paint();
     });
 
-    const idField = document.createElement("div");
-    idField.className = "neo-field";
-    idField.style.marginTop = "8px";
-    const idLabel = document.createElement("div");
-    idLabel.className = "neo-field-label";
-    idLabel.textContent = this.store.t("settings_discord_app_id");
-    const idInput = document.createElement("input");
-    idInput.type = "text";
-    idInput.inputMode = "numeric";
-    idInput.autocomplete = "off";
-    idInput.spellcheck = false;
-    idInput.maxLength = 20;
-    idInput.placeholder = "17–20";
-    idInput.value = this.rpcIdDraft;
-    idInput.addEventListener("input", () => {
-      const digits = idInput.value.replace(/\D/g, "").slice(0, 20);
-      if (idInput.value !== digits) idInput.value = digits;
-      this.rpcIdDraft = digits;
-    });
-    idField.append(idLabel, idInput);
-    wrap.append(row, idField);
+    wrap.append(row);
     return wrap;
   }
 

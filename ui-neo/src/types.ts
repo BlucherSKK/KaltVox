@@ -25,7 +25,6 @@ export interface ConfigDto {
   thumbSize: number;
   thumbBlur: number;
   discordRpc: boolean;
-  discordClientId: string;
   loadError: string | null;
   blocks: BlockDto[];
   donutTestMode: "" | "scan" | "cache";
@@ -187,7 +186,6 @@ export interface SettingsSnapshot {
   language: string | null;
   accentColor: string | null;
   discordRpc: boolean;
-  discordClientId: string;
 }
 
 export interface PlaylistDragState {

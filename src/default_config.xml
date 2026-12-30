@@ -20,7 +20,6 @@
     <thumbSize>36</thumbSize>
     <thumbBlur>0.5</thumbBlur>
     <discordRpc>false</discordRpc>
-    <discordClientId></discordClientId>
   </session>
   <window>
     <background>#1e1a16</background>

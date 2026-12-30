@@ -112,5 +112,4 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("accent_cyan", "青色"),
     ("accent_gold", "金色"),
     ("settings_discord_rpc", "Discord RPC"),
-    ("settings_discord_app_id", "應用程式 ID"),
 ];

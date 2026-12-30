@@ -26,7 +26,6 @@ function makeBootstrap(accentColor: string | null = null): BootstrapDto {
       thumbSize: 40,
       thumbBlur: 0.5,
       discordRpc: false,
-      discordClientId: "",
       loadError: null,
       blocks: [],
       donutTestMode: "",

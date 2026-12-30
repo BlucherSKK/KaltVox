@@ -128,8 +128,7 @@ export const api = {
     thumbBlur: number,
     language: string | null,
     accentColor: string | null,
-    discordRpc: boolean,
-    discordClientId: string
+    discordRpc: boolean
   ) =>
     invoke<ConfigDto>("save_settings", {
       musicDir,
@@ -138,7 +137,6 @@ export const api = {
       language,
       accentColor,
       discordRpc,
-      discordClientId,
     }),
   deleteDatabase: () => invoke<void>("delete_database"),
   pickMusicFolder: () => invoke<string | null>("pick_music_folder"),

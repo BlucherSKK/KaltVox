@@ -335,7 +335,7 @@ mod tests {
         assert_eq!(codes, sorted, "LANGUAGES must be sorted and unique");
 
         let en_keys: BTreeSet<&str> = en::STRINGS.iter().map(|(k, _)| *k).collect();
-        assert_eq!(en_keys.len(), 108);
+        assert_eq!(en_keys.len(), 107);
         let en_placeholders: BTreeMap<&str, BTreeSet<String>> =
             en::STRINGS.iter().map(|(k, v)| (*k, extract_placeholders(v))).collect();
 

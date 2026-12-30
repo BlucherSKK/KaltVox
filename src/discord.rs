@@ -18,15 +18,20 @@
 
 //! Discord Rich Presence over the local IPC socket used by Discord and Vesktop.
 //!
-//! The application id is public: Discord shows it to every client on this machine.
-//! Create one at <https://discord.com/developers/applications>. An unknown id is rejected
-//! with "Invalid Client ID" and no status is published.
+//! The application id is fixed. Discord rejects an unknown id and shows nothing.
+//! Track art is not a local file Discord can read: the cover is published as an
+//! external image URL, then referenced from the activity. Without that URL Discord
+//! draws the application icon.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const CLIENT_ID: &str = "1587790769245257742";
 
 const OP_HANDSHAKE: u32 = 0;
 const OP_FRAME: u32 = 1;
@@ -38,23 +43,28 @@ const OP_PONG: u32 = 4;
 #[derive(Clone, Debug, PartialEq)]
 pub struct View {
     pub enabled: bool,
-    pub client_id: String,
     pub active: bool,
     pub paused: bool,
     pub title: String,
     pub artist: String,
     pub album: String,
     pub position_secs: f64,
+    /// Stable id of the cover bytes. Empty when the track has no art. `"pending"`
+    /// while the thumbnail is still being decoded.
+    pub cover_key: String,
+    pub cover_jpeg: Option<Arc<[u8]>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 struct Update {
-    client_id: String,
     show: bool,
     paused: bool,
     title: String,
     state: String,
+    cover_text: String,
     start_ms: Option<u64>,
+    cover_key: String,
+    cover_jpeg: Option<Arc<[u8]>>,
 }
 
 enum Cmd {
@@ -86,11 +96,14 @@ impl Watch {
     }
 
     pub fn sync(&mut self, view: View) {
-        let client_id = normalize_client_id(&view.client_id);
-        let show = view.enabled && !client_id.is_empty() && view.active && !view.title.is_empty();
+        let show = view.enabled && view.active && !view.title.is_empty();
         let state = presence_state(&view.artist, &view.album);
-        let identity =
-            format!("{client_id}|{}|{show}|{}|{}|{state}", view.enabled, view.paused, view.title);
+        let cover_text = if view.album.trim().is_empty() {
+            view.artist.trim().to_string()
+        } else {
+            view.album.trim().to_string()
+        };
+        let identity = format!("{show}|{}|{}|{state}|{}", view.paused, view.title, view.cover_key);
         if identity != self.identity {
             self.identity = identity;
             self.start_ms = if show && !view.paused {
@@ -114,12 +127,14 @@ impl Watch {
         }
 
         let update = Update {
-            client_id,
             show,
             paused: view.paused,
             title: view.title,
             state,
+            cover_text,
             start_ms: self.start_ms,
+            cover_key: view.cover_key,
+            cover_jpeg: view.cover_jpeg,
         };
         if self.last.as_ref() == Some(&update) {
             return;
@@ -149,15 +164,6 @@ fn presence_state(artist: &str, album: &str) -> String {
     }
 }
 
-fn normalize_client_id(raw: &str) -> String {
-    let digits: String = raw.chars().filter(|ch| ch.is_ascii_digit()).collect();
-    if (17..=20).contains(&digits.len()) {
-        digits
-    } else {
-        String::new()
-    }
-}
-
 fn unix_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -165,12 +171,13 @@ fn unix_ms() -> u64 {
 fn worker(rx: Receiver<Cmd>) {
     let mut session: Option<Session> = None;
     let mut current: Option<Update> = None;
+    let mut covers = CoverBook::new();
     loop {
         let cmd = match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(cmd) => cmd,
             Err(RecvTimeoutError::Timeout) => {
                 if let Some(update) = current.clone() {
-                    session = apply(session, &update);
+                    session = apply(session, &update, &mut covers);
                 }
                 continue;
             }
@@ -197,14 +204,14 @@ fn worker(rx: Receiver<Cmd>) {
                     }
                 }
                 if let Some(update) = current.clone() {
-                    session = apply(session, &update);
+                    session = apply(session, &update, &mut covers);
                 }
             }
         }
     }
 }
 
-fn apply(session: Option<Session>, update: &Update) -> Option<Session> {
+fn apply(session: Option<Session>, update: &Update, covers: &mut CoverBook) -> Option<Session> {
     if !update.show {
         if let Some(mut session) = session {
             session.clear();
@@ -212,21 +219,26 @@ fn apply(session: Option<Session>, update: &Update) -> Option<Session> {
         return None;
     }
     let mut session = match session {
-        Some(session) if session.client_id == update.client_id => session,
-        Some(mut previous) => {
-            previous.clear();
-            Session::connect(&update.client_id)?
-        }
-        None => Session::connect(&update.client_id)?,
+        Some(session) => session,
+        None => Session::connect()?,
     };
-    if session.set_activity(update).is_err() {
+    let cached = covers.cached(&update.cover_key);
+    if session.set_activity(update, cached.as_deref()).is_err() {
         return None;
+    }
+    if cached.is_none() {
+        if let Some(jpeg) = update.cover_jpeg.as_deref() {
+            if let Some(url) = covers.publish(&update.cover_key, jpeg) {
+                if session.set_activity(update, Some(&url)).is_err() {
+                    return None;
+                }
+            }
+        }
     }
     Some(session)
 }
 
 struct Session {
-    client_id: String,
     stream: Stream,
     nonce: u64,
     listening_ok: bool,
@@ -240,15 +252,14 @@ enum Stream {
 }
 
 impl Session {
-    fn connect(client_id: &str) -> Option<Self> {
+    fn connect() -> Option<Self> {
         let stream = connect_any()?;
         let mut session = Self {
-            client_id: client_id.to_string(),
             stream,
             nonce: 1,
             listening_ok: true,
         };
-        let hello = serde_json::json!({ "v": 1, "client_id": client_id });
+        let hello = serde_json::json!({ "v": 1, "client_id": CLIENT_ID });
         session.write_op(OP_HANDSHAKE, &hello.to_string()).ok()?;
         let reply = session.read_frame().ok()?;
         if reply.0 == OP_CLOSE {
@@ -257,8 +268,17 @@ impl Session {
         Some(session)
     }
 
-    fn set_activity(&mut self, update: &Update) -> Result<(), ()> {
-        let activity = activity_json(update, self.listening_ok);
+    fn set_activity(&mut self, update: &Update, image_url: Option<&str>) -> Result<(), ()> {
+        self.send_activity(update, image_url, self.listening_ok)
+    }
+
+    fn send_activity(
+        &mut self,
+        update: &Update,
+        image_url: Option<&str>,
+        listening: bool,
+    ) -> Result<(), ()> {
+        let activity = activity_json(update, listening, image_url);
         let nonce = self.nonce.to_string();
         self.nonce = self.nonce.wrapping_add(1);
         let frame = serde_json::json!({
@@ -273,9 +293,14 @@ impl Session {
             }
             if op == OP_PING {
                 let _ = self.write_op(OP_PONG, &body);
-            } else if self.listening_ok && body.contains("Invalid") && update.show {
-                self.listening_ok = false;
-                return self.set_activity(update);
+            } else if body.contains("Invalid") {
+                if listening && self.listening_ok {
+                    self.listening_ok = false;
+                    return self.send_activity(update, image_url, false);
+                }
+                if image_url.is_some() {
+                    return self.send_activity(update, None, listening);
+                }
             }
         }
         Ok(())
@@ -375,7 +400,7 @@ fn ipc_paths() -> Vec<PathBuf> {
     out
 }
 
-fn activity_json(update: &Update, listening: bool) -> serde_json::Value {
+fn activity_json(update: &Update, listening: bool, image_url: Option<&str>) -> serde_json::Value {
     let mut activity = serde_json::json!({
         "name": "KaltVox",
         "type": if listening { 2 } else { 0 },
@@ -387,7 +412,148 @@ fn activity_json(update: &Update, listening: bool) -> serde_json::Value {
     if let Some(start) = update.start_ms.filter(|_| !update.paused) {
         activity["timestamps"] = serde_json::json!({ "start": start });
     }
+    if let Some(url) = image_url.filter(|url| url.starts_with("https://")) {
+        let mut assets = serde_json::json!({ "large_image": url });
+        if !update.cover_text.is_empty() {
+            assets["large_text"] = serde_json::Value::String(update.cover_text.clone());
+        }
+        activity["assets"] = assets;
+    }
     activity
+}
+
+struct CoverBook {
+    urls: HashMap<String, String>,
+    retry_after: HashMap<String, Instant>,
+    agent: ureq::Agent,
+}
+
+impl CoverBook {
+    fn new() -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .timeout_connect(Duration::from_secs(8))
+            .timeout_read(Duration::from_secs(20))
+            .timeout_write(Duration::from_secs(20))
+            .build();
+        Self {
+            urls: HashMap::new(),
+            retry_after: HashMap::new(),
+            agent,
+        }
+    }
+
+    fn cached(&self, key: &str) -> Option<String> {
+        if key.is_empty() || key == "pending" {
+            return None;
+        }
+        self.urls.get(key).cloned()
+    }
+
+    fn publish(&mut self, key: &str, jpeg: &[u8]) -> Option<String> {
+        if key.is_empty() || key == "pending" || jpeg.is_empty() {
+            return None;
+        }
+        if let Some(url) = self.cached(key) {
+            return Some(url);
+        }
+        if let Some(at) = self.retry_after.get(key) {
+            if Instant::now() < *at {
+                return None;
+            }
+        }
+        let Some(prepared) = discord_jpeg(jpeg) else {
+            self.retry_after.insert(key.to_string(), Instant::now() + Duration::from_secs(120));
+            return None;
+        };
+        match upload_cover(&self.agent, &prepared) {
+            Some(url) => {
+                self.retry_after.remove(key);
+                self.urls.insert(key.to_string(), url.clone());
+                Some(url)
+            }
+            None => {
+                self.retry_after.insert(key.to_string(), Instant::now() + Duration::from_secs(45));
+                None
+            }
+        }
+    }
+}
+
+/// Discord's asset proxy wants a square image. The library thumbnail is at most 256px,
+/// so this crops to a square and scales it to 512 before upload.
+fn discord_jpeg(src: &[u8]) -> Option<Vec<u8>> {
+    let image = image::load_from_memory(src).ok()?;
+    let side = image.width().min(image.height());
+    if side == 0 {
+        return None;
+    }
+    let x = (image.width() - side) / 2;
+    let y = (image.height() - side) / 2;
+    let cropped = image.crop_imm(x, y, side, side);
+    let sized = if side == 512 {
+        cropped
+    } else {
+        cropped.resize_exact(512, 512, image::imageops::FilterType::Triangle)
+    };
+    let rgb = sized.to_rgb8();
+    let mut out = Vec::new();
+    let mut encoder = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 80);
+    encoder.encode(rgb.as_raw(), 512, 512, image::ExtendedColorType::Rgb8).ok()?;
+    Some(out)
+}
+
+fn upload_cover(agent: &ureq::Agent, jpeg: &[u8]) -> Option<String> {
+    // Discord fetches the activity image itself, so the bytes have to live at a
+    // public https URL. Catbox accepts an anonymous upload and returns that URL.
+    post_jpeg(agent, "https://catbox.moe/user/api.php", &[("reqtype", "fileupload")], jpeg)
+}
+
+fn post_jpeg(
+    agent: &ureq::Agent,
+    endpoint: &str,
+    fields: &[(&str, &str)],
+    jpeg: &[u8],
+) -> Option<String> {
+    let boundary = multipart_boundary(jpeg);
+    let mut body = Vec::with_capacity(jpeg.len() + 512);
+    for (name, value) in fields {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n")
+                .as_bytes(),
+        );
+    }
+    body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+    body.extend_from_slice(
+        b"Content-Disposition: form-data; name=\"fileToUpload\"; filename=\"cover.jpg\"\r\n",
+    );
+    body.extend_from_slice(b"Content-Type: image/jpeg\r\n\r\n");
+    body.extend_from_slice(jpeg);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    let response = agent
+        .post(endpoint)
+        .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+        .set("User-Agent", "KaltVox")
+        .send_bytes(&body)
+        .ok()?;
+    let text = response.into_string().ok()?;
+    let url = text.trim();
+    if url.starts_with("https://") && !url.contains(char::is_whitespace) {
+        Some(url.to_string())
+    } else {
+        None
+    }
+}
+
+fn multipart_boundary(jpeg: &[u8]) -> String {
+    let mut n = 0u32;
+    loop {
+        let boundary = format!("----KaltVoxCover{n:08x}");
+        if !jpeg.windows(boundary.len()).any(|window| window == boundary.as_bytes()) {
+            return boundary;
+        }
+        n = n.wrapping_add(1);
+    }
 }
 
 fn encode_frame(op: u32, body: &[u8]) -> Vec<u8> {
@@ -401,6 +567,7 @@ fn encode_frame(op: u32, body: &[u8]) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use image::ImageEncoder;
 
     #[test]
     fn frame_header_is_little_endian_opcode_and_length() {
@@ -410,28 +577,48 @@ mod tests {
         assert_eq!(&frame[8..], br#"{"a":1}"#);
     }
 
-    #[test]
-    fn client_id_keeps_a_discord_snowflake() {
-        assert_eq!(normalize_client_id(" 123456789012345678 "), "123456789012345678");
-        assert!(normalize_client_id("nope").is_empty());
-        assert!(normalize_client_id("123").is_empty());
-    }
-
-    #[test]
-    fn paused_activity_has_no_elapsed_clock() {
-        let update = Update {
-            client_id: "123456789012345678".into(),
+    fn sample_update() -> Update {
+        Update {
             show: true,
             paused: true,
             title: "Night Bus".into(),
             state: "Ada — Line".into(),
+            cover_text: "Line".into(),
             start_ms: Some(1),
-        };
-        let json = activity_json(&update, true);
+            cover_key: String::new(),
+            cover_jpeg: None,
+        }
+    }
+
+    #[test]
+    fn paused_activity_has_no_elapsed_clock() {
+        let json = activity_json(&sample_update(), true, None);
         assert_eq!(json["type"], 2);
         assert_eq!(json["details"], "Night Bus");
         assert_eq!(json["state"], "Ada — Line");
         assert!(json.get("timestamps").is_none());
+        assert!(json.get("assets").is_none());
+    }
+
+    #[test]
+    fn activity_uses_the_track_cover_url_instead_of_the_app_icon() {
+        let json = activity_json(&sample_update(), true, Some("https://files.example/cover.jpg"));
+        assert_eq!(json["assets"]["large_image"], "https://files.example/cover.jpg");
+        assert_eq!(json["assets"]["large_text"], "Line");
+        let bare = activity_json(&sample_update(), true, Some("not-a-url"));
+        assert!(bare.get("assets").is_none());
+    }
+
+    #[test]
+    fn discord_jpeg_is_a_512_square() {
+        let mut raw = Vec::new();
+        let pixels: Vec<u8> = (0..8 * 4 * 3).map(|i| (i * 13) as u8).collect();
+        image::codecs::png::PngEncoder::new(&mut raw)
+            .write_image(&pixels, 8, 4, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let jpeg = discord_jpeg(&raw).unwrap();
+        let decoded = image::load_from_memory(&jpeg).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (512, 512));
     }
 
     #[test]

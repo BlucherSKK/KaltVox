@@ -112,5 +112,4 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("accent_cyan", "فیروزه‌ای"),
     ("accent_gold", "طلایی"),
     ("settings_discord_rpc", "Discord RPC"),
-    ("settings_discord_app_id", "شناسه برنامه"),
 ];

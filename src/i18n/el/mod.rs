@@ -115,5 +115,4 @@ pub const STRINGS: &[(&str, &str)] = &[
     ("accent_cyan", "Κυανό"),
     ("accent_gold", "Χρυσό"),
     ("settings_discord_rpc", "Discord RPC"),
-    ("settings_discord_app_id", "ID εφαρμογής"),
 ];

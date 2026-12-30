@@ -29,7 +29,6 @@ function makeBootstrap(): BootstrapDto {
       thumbSize: 36,
       thumbBlur: 0.5,
       discordRpc: false,
-      discordClientId: "",
       loadError: null,
       blocks: [],
       donutTestMode: "",

@@ -868,17 +868,11 @@ impl Player {
         self.config.accent_color = accent.and_then(|raw| config::normalize_accent_color(&raw));
     }
 
-    pub(crate) fn set_discord_rpc(&mut self, enabled: bool, client_id: &str) {
-        let digits: String = client_id.chars().filter(|ch| ch.is_ascii_digit()).collect();
-        self.config.discord_client_id = if (17..=20).contains(&digits.len()) {
-            digits
-        } else {
-            String::new()
-        };
+    pub(crate) fn set_discord_rpc(&mut self, enabled: bool) {
         self.config.discord_rpc = enabled;
     }
 
-    pub(crate) fn discord_view(&self) -> crate::discord::View {
+    pub(crate) fn discord_view(&mut self) -> crate::discord::View {
         let playing = self.playing;
         let audible = self.is_playing();
         let (position_secs, _) = self.timeline();
@@ -897,15 +891,34 @@ impl Player {
             }
             None => (String::new(), String::new(), String::new(), false),
         };
+        let (cover_key, cover_jpeg) = match self.current_track() {
+            Some(item) => {
+                let path = item.path.clone();
+                let queued = self.thumb_pending.contains(path.to_string_lossy().as_ref());
+                match self.thumbnail(&path) {
+                    CachedThumb::Ready(hash, bytes) => (cover_key_hex(&hash), Some(bytes)),
+                    CachedThumb::Pending => {
+                        if !queued {
+                            self.request_thumb(&path);
+                            self.flush_thumb_requests();
+                        }
+                        ("pending".to_string(), None)
+                    }
+                    CachedThumb::Missing => (String::new(), None),
+                }
+            }
+            None => (String::new(), None),
+        };
         crate::discord::View {
             enabled: self.config.discord_rpc,
-            client_id: self.config.discord_client_id.clone(),
             active: playing && has_track,
             paused: playing && !audible,
             title,
             artist,
             album,
             position_secs,
+            cover_key,
+            cover_jpeg,
         }
     }
 
@@ -1645,6 +1658,16 @@ impl Player {
             }
         }
     }
+}
+
+fn cover_key_hex(hash: &CoverHash) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(hash.len() * 2);
+    for byte in hash {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    out
 }
 
 pub(crate) fn cover_color(key: &str) -> [u8; 3] {

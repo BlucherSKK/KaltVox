@@ -84,7 +84,6 @@ pub struct Config {
     pub thumb_size: f32,
     pub thumb_blur: f32,
     pub discord_rpc: bool,
-    pub discord_client_id: String,
     pub blocks: Vec<Block>,
     pub path: PathBuf,
     pub load_error: Option<String>,
@@ -281,7 +280,6 @@ impl Config {
             },
             2,
         );
-        push_text(&mut out, "discordClientId", &self.discord_client_id, 2);
         out.push_str("  </session>\n");
         let mut blocks = self.blocks.clone();
         blocks.sort_by_key(|block| draw_rank(&block.name));
@@ -343,7 +341,6 @@ fn broken(path: PathBuf, error: String) -> Config {
         thumb_size: 36.0,
         thumb_blur: 0.5,
         discord_rpc: false,
-        discord_client_id: String::new(),
         blocks: Vec::new(),
         path,
         load_error: Some(error),
@@ -414,7 +411,6 @@ fn parse_document(text: &str) -> Result<Config, String> {
         thumb_size: 36.0,
         thumb_blur: 0.5,
         discord_rpc: false,
-        discord_client_id: String::new(),
         blocks: Vec::new(),
         path: PathBuf::new(),
         load_error: None,
@@ -500,15 +496,6 @@ fn apply_tree(cfg: &mut Config, text: &str) -> Result<(), String> {
                             value.to_ascii_lowercase().as_str(),
                             "1" | "true" | "yes" | "on"
                         );
-                    }
-                    "discordClientId" => {
-                        let digits: String =
-                            value.chars().filter(|ch| ch.is_ascii_digit()).collect();
-                        cfg.discord_client_id = if (17..=20).contains(&digits.len()) {
-                            digits
-                        } else {
-                            String::new()
-                        };
                     }
                     _ => {}
                 }
@@ -828,7 +815,6 @@ mod tests {
         cfg.thumb_size = 52.0;
         cfg.thumb_blur = 1.5;
         cfg.discord_rpc = true;
-        cfg.discord_client_id = "123456789012345678".into();
         let again = parse_overlay(&cfg.to_xml()).unwrap();
         assert_eq!(again.music_dir, cfg.music_dir);
         assert!((again.volume - 0.42).abs() < 0.001);
@@ -842,7 +828,6 @@ mod tests {
         assert!((again.thumb_size - 52.0).abs() < 0.01);
         assert!((again.thumb_blur - 1.5).abs() < 0.01);
         assert!(again.discord_rpc);
-        assert_eq!(again.discord_client_id, "123456789012345678");
         assert_eq!(normalize_accent_color("default"), None);
         assert_eq!(normalize_accent_color("AUTO"), None);
         assert_eq!(normalize_accent_color("Purple"), Some("purple".into()));
@@ -861,7 +846,6 @@ mod tests {
         assert!(cfg.music_dir.is_none());
         assert!(cfg.last_playlist.is_none());
         assert!(!cfg.discord_rpc);
-        assert!(cfg.discord_client_id.is_empty());
     }
 
     #[test]

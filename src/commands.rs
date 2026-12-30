@@ -158,7 +158,6 @@ pub fn save_settings(
     language: Option<String>,
     accent_color: Option<String>,
     discord_rpc: bool,
-    discord_client_id: String,
 ) -> Result<ConfigDto, String> {
     let dto = backend.save_settings(
         music_dir,
@@ -167,7 +166,6 @@ pub fn save_settings(
         language,
         accent_color,
         discord_rpc,
-        discord_client_id,
     )?;
     tray.refresh();
     Ok(dto)

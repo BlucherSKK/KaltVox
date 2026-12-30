@@ -70,7 +70,6 @@ pub struct ConfigDto {
     pub thumb_size: f32,
     pub thumb_blur: f32,
     pub discord_rpc: bool,
-    pub discord_client_id: String,
     pub load_error: Option<String>,
     pub blocks: Vec<BlockDto>,
     pub donut_test_mode: String,
@@ -279,7 +278,6 @@ pub fn config_to_dto(config: &Config) -> ConfigDto {
         thumb_size: config.thumb_size,
         thumb_blur: config.thumb_blur,
         discord_rpc: config.discord_rpc,
-        discord_client_id: config.discord_client_id.clone(),
         load_error: config.load_error.clone(),
         blocks: config
             .blocks
@@ -466,7 +464,6 @@ enum ActorMsg {
         language: Option<String>,
         accent_color: Option<String>,
         discord_rpc: bool,
-        discord_client_id: String,
         reply: Sender<Result<ConfigDto, String>>,
     },
     DeleteDatabase,
@@ -826,7 +823,6 @@ impl AppBackend {
         language: Option<String>,
         accent_color: Option<String>,
         discord_rpc: bool,
-        discord_client_id: String,
     ) -> Result<ConfigDto, String> {
         self.request(|reply| ActorMsg::SaveSettings {
             music_dir,
@@ -835,7 +831,6 @@ impl AppBackend {
             language,
             accent_color,
             discord_rpc,
-            discord_client_id,
             reply,
         })?
     }
@@ -1128,7 +1123,6 @@ fn handle_msg(
             language,
             accent_color,
             discord_rpc,
-            discord_client_id,
             reply,
         } => {
             player.set_thumb_size(thumb_size.round());
@@ -1136,7 +1130,7 @@ fn handle_msg(
             player.set_music_dir(&music_dir);
             player.set_language(language);
             player.set_accent_color(accent_color);
-            player.set_discord_rpc(discord_rpc, &discord_client_id);
+            player.set_discord_rpc(discord_rpc);
             player.commit_settings();
             *config_dirty = true;
             *lib_dirty = true;
