@@ -112,7 +112,8 @@ export class SidebarComponent {
         : route.kind === "album"
           ? `al:${route.artist}:${route.album}`
           : route.kind;
-    const sig = `${lang}:${ready}:${routeSig}:${this.store.library.coverGeneration}:${this.store.library.tracks.length}:${playingIdx}:${playing}:${plSig}`;
+    const blur = this.store.config.thumbBlur;
+    const sig = `${lang}:${ready}:${routeSig}:${this.store.library.coverGeneration}:${this.store.library.tracks.length}:${playingIdx}:${playing}:${blur}:${plSig}`;
     if (!force && sig === this.lastSig) return;
     this.lastSig = sig;
 
@@ -175,7 +176,9 @@ export class SidebarComponent {
         coverGen,
         (tIdx) => this.store.coverRev(tIdx),
         p.name,
-        18
+        18,
+        undefined,
+        this.store.config.thumbBlur
       );
 
       const text = document.createElement("div");

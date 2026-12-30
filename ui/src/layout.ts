@@ -1,6 +1,7 @@
 // Copyright (C) 2026 BlucherSKK <rus.bondarenko2007@gmail.com>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { applyClassicAccentVars } from "./accent";
 import { lightenRgba, parseRgba, rgbaCss } from "./format";
 import type { BlockDto, ConfigDto } from "./types";
 
@@ -23,9 +24,7 @@ export interface PanelHost {
 const DEFAULT_PANEL_BG: [number, number, number, number] = [0x3c, 0x34, 0x2c, 0xff];
 const DEFAULT_TEXT: [number, number, number, number] = [0xf3, 0xe6, 0xd0, 0xff];
 const DEFAULT_BORDER: [number, number, number, number] = [0x12, 0x0e, 0x0b, 0xff];
-const DEFAULT_AMBER: [number, number, number, number] = [0xff, 0xb1, 0x43, 0xff];
 const DEFAULT_WINDOW_BG: [number, number, number, number] = [0x1e, 0x1a, 0x16, 0xff];
-const DEFAULT_ACCENT: [number, number, number, number] = [0xff, 0x9f, 0x1c, 0xff];
 
 export function parseLen(raw: string | undefined): Len {
   if (!raw) return { kind: "auto" };
@@ -130,11 +129,10 @@ export function applyThemeVars(config: ConfigDto): void {
   const winBlock = findBlock(config, "window");
   const bg = parseRgba(winBlock?.props.background) ?? DEFAULT_WINDOW_BG;
   const text = parseRgba(winBlock?.props.color) ?? DEFAULT_TEXT;
-  const accent = parseRgba(winBlock?.props.accent) ?? DEFAULT_ACCENT;
   const root = document.documentElement.style;
   root.setProperty("--kv-bg", rgbaCss(bg));
   root.setProperty("--kv-text", rgbaCss(text));
-  root.setProperty("--kv-accent", rgbaCss(accent));
+  applyClassicAccentVars(config);
 }
 
 const PANEL_NAMES = [
@@ -227,7 +225,15 @@ export class LayoutManager {
 
       if (showHeader) {
         const headerBg = parseRgba(block.props.headerBackground) ?? lightenRgba(bg, 18);
-        const headerFg = parseRgba(block.props.headerColor) ?? DEFAULT_AMBER;
+        const rawHeaderFg = block.props.headerColor?.trim().toLowerCase();
+        const useAccentVar =
+          !rawHeaderFg ||
+          rawHeaderFg === "#ffb143" ||
+          rawHeaderFg === "#ff9f1c" ||
+          Boolean(config.accentColor && config.accentColor !== "default");
+        const headerFgCss = useAccentVar
+          ? "var(--kv-amber)"
+          : rgbaCss(parseRgba(block.props.headerColor) ?? [0xff, 0xb1, 0x43, 0xff], 1);
         if (!host.header) {
           host.header = document.createElement("div");
           host.header.className = "kv-panel-header";
@@ -236,7 +242,7 @@ export class LayoutManager {
         host.header.style.display = "flex";
         host.header.style.height = `${headerH}px`;
         host.header.style.background = rgbaCss(headerBg, 1);
-        host.header.style.color = rgbaCss(headerFg, 1);
+        host.header.style.color = headerFgCss;
         host.header.style.borderBottomColor = rgbaCss(borderColor, 1);
         host.header.style.fontSize = `${Math.min(28, Math.max(11, fontSize - 1))}px`;
         host.header.textContent = title.toUpperCase();

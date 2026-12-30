@@ -48,7 +48,7 @@ export class PlaylistModalsComponent {
         : this.store.t("modal_delete_playlist_title");
     const closeBtn = document.createElement("button");
     closeBtn.className = "kv-dialog-close";
-    closeBtn.innerHTML = iconSvg("close", "#ffb143", 12);
+    closeBtn.innerHTML = iconSvg("close", "var(--kv-amber)", 12);
     closeBtn.addEventListener("click", () => this.store.setModal(null));
     header.append(titleSpan, closeBtn);
 

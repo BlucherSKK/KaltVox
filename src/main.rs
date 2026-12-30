@@ -36,6 +36,59 @@ const PROTOCOL_BASE: &str = "http://kaltvox.localhost";
 #[cfg(not(target_os = "windows"))]
 const PROTOCOL_BASE: &str = "kaltvox://localhost";
 
+#[cfg(target_os = "linux")]
+mod linux_window {
+    use gtk::prelude::*;
+    use tauri::WebviewWindow;
+    use webkit2gtk::WebViewExt;
+
+    fn punch_alpha(widget: &gtk::Widget) {
+        if let Some(gdk_window) = widget.window() {
+            // NULL means "fully opaque". An empty region tells the compositor
+            // the buffer has alpha, so CSS-rounded corners can show the desktop.
+            let empty = gtk::cairo::Region::create();
+            gdk_window.set_opaque_region(Some(&empty));
+        }
+        if let Some(view) = widget.downcast_ref::<webkit2gtk::WebView>() {
+            view.set_background_color(&gtk::gdk::RGBA::new(0.0, 0.0, 0.0, 0.0));
+        }
+        if let Some(container) = widget.downcast_ref::<gtk::Container>() {
+            for child in container.children() {
+                punch_alpha(&child);
+            }
+        }
+    }
+
+    pub fn allow_transparent_corners(window: &WebviewWindow) {
+        let Ok(gtk_window) = window.gtk_window() else {
+            return;
+        };
+        gtk_window.set_app_paintable(true);
+        if let Some(screen) = GtkWindowExt::screen(&gtk_window) {
+            if let Some(visual) = screen.rgba_visual() {
+                gtk_window.set_visual(Some(&visual));
+            }
+            let provider = gtk::CssProvider::new();
+            if provider
+                .load_from_data(b"window, webkitwebview { background-color: transparent; }")
+                .is_ok()
+            {
+                gtk::StyleContext::add_provider_for_screen(
+                    &screen,
+                    &provider,
+                    gtk::STYLE_PROVIDER_PRIORITY_APPLICATION,
+                );
+            }
+        }
+        let root = gtk_window.clone();
+        gtk_window.connect_realize(move |win| punch_alpha(win.upcast_ref()));
+        gtk_window.connect_size_allocate(move |win, _| punch_alpha(win.upcast_ref()));
+        if root.window().is_some() {
+            punch_alpha(root.upcast_ref());
+        }
+    }
+}
+
 fn logical_window_size(window: &WebviewWindow) -> Option<(f32, f32)> {
     if window.is_maximized().unwrap_or(false) {
         return None;
@@ -73,6 +126,9 @@ fn main() {
         .and_then(|b| config::color(b, "background"))
         .map(|[r, g, b, a]| Color(r, g, b, a))
         .unwrap_or(Color(0x1e, 0x1a, 0x16, 0xff));
+    let window_chrome =
+        kaltvox::window_chrome::parse_ui_js(&config::load_ui_js().unwrap_or_default());
+    let transparent_corners = window_chrome.wants_transparent_corners();
 
     tauri::Builder::default()
         .register_asynchronous_uri_scheme_protocol("kaltvox", |ctx, request, responder| {
@@ -179,9 +235,16 @@ fn main() {
             .decorations(false)
             .resizable(true)
             .visible(false)
-            .background_color(bg_color)
+            .transparent(transparent_corners)
+            .shadow(false)
+            .background_color(if transparent_corners {
+                Color(0, 0, 0, 0)
+            } else {
+                bg_color
+            })
             .initialization_script(format!(
-                "window.__KALTVOX_ORIGIN__ = {PROTOCOL_BASE:?};\nwindow.__KALTVOX_INITIAL_CONFIG__ = {initial_config_json};"
+                "window.__KALTVOX_ORIGIN__ = {PROTOCOL_BASE:?};\nwindow.__KALTVOX_INITIAL_CONFIG__ = {initial_config_json};\n{}",
+                window_chrome.init_script()
             ));
 
             if let Some(win_icon) = icon::tauri_window_icon() {
@@ -189,12 +252,18 @@ fn main() {
             }
 
             let window = builder.build()?;
+            #[cfg(target_os = "linux")]
+            if transparent_corners {
+                linux_window::allow_transparent_corners(&window);
+            }
             let win_for_events = window.clone();
             let event_app = app_handle.clone();
             window.on_window_event(move |event| match event {
                 WindowEvent::Resized(_) => {
-                    if let Some((w, h)) = logical_window_size(&win_for_events) {
-                        event_app.state::<AppBackend>().remember_window(w, h);
+                    if win_for_events.is_visible().unwrap_or(false) {
+                        if let Some((w, h)) = logical_window_size(&win_for_events) {
+                            event_app.state::<AppBackend>().remember_window(w, h);
+                        }
                     }
                 }
                 WindowEvent::CloseRequested { .. } => {
@@ -233,6 +302,7 @@ fn main() {
             commands::preview_thumb_settings,
             commands::revert_thumb_settings,
             commands::save_settings,
+            commands::apply_style_window_size,
             commands::delete_database,
             commands::pick_music_folder,
             commands::pick_cover_image,

@@ -438,6 +438,7 @@ export const VIEWS_CSS = `
 }
 .neo-card-play {
   position: absolute;
+  z-index: 2;
   right: 8px;
   bottom: 8px;
   width: 44px;

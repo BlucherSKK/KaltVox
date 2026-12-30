@@ -182,7 +182,7 @@ export class LibraryTabComponent {
   private buildArtistRow(row: Extract<FlatRow, { kind: "artist" }>): HTMLElement {
     const el = document.createElement("div");
     el.className = "kv-disclosure kv-disclosure-artist";
-    el.innerHTML = `${iconSvg(row.open ? "down" : "right", "#ffb143", 10)}<span></span>`;
+    el.innerHTML = `${iconSvg(row.open ? "down" : "right", "var(--kv-amber)", 10)}<span></span>`;
     el.querySelector("span")!.textContent = row.label;
     el.addEventListener("click", () => {
       if (this.store.openArtists.has(row.artist)) this.store.openArtists.delete(row.artist);

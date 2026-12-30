@@ -1,15 +1,17 @@
-# v0.1.2
+# v0.1.3
 
-Republish of the 0.1.1 player plus the optional **Neo** interface style. The 0.1.1 GitHub tag was removed after the release failed to publish `kaltvox-style-neo`, while `kaltvox` and `kaltvox-bin` were already updated on the AUR. This version moves the tag forward so all three packages publish together.
+Settings for accent color and Discord Rich Presence, playlist-cover blur in the Neo style, theme-controlled window corners, and Linux playback that stays on the shared sound server.
 
 ## What's New
 
-- **Neo UI style**: Alternative dark interface in `ui-neo/`, bundled with `./scripts/build-ui.sh --neo`. It does not replace the default industrial UI inside the player binary.
-- **AUR package `kaltvox-style-neo`**: Installs the Neo bundle to `~/.config/kaltvox/ui.js`. `kaltvox-style-neo --restore` puts the previous UI back. Updating `kaltvox` or `kaltvox-bin` does not overwrite an installed style. The package depends on `kaltvox`, which both `kaltvox` and `kaltvox-bin` provide.
+- **Accent color**: Both interfaces add a swatch picker in Settings. Presets are green, orange, blue, purple, rose, cyan, and gold. The choice is stored in `config.xml` as `accentColor`.
+- **Discord Rich Presence**: A Settings checkbox shows the current track in Discord or Vesktop. Paste the Application ID of your own Discord application (17–20 digits from the developer portal). With an empty ID the checkbox does not connect. While a track is playing the status is Listening, with the title, artist, and album. Pause keeps the activity and stops the elapsed clock. Stop, turning the checkbox off, or quitting clears it.
+- **Neo playlist covers**: Covers in the Neo sidebar, playlist grid, and playlist header use the same thumbnail blur setting as track covers.
+- **Window chrome from the theme**: A UI bundle can declare `@kv.window radius:12px; border:1px solid #4a4a4a`. KaltVox reads that line, publishes `--kv-window-radius`, `--kv-window-border-width`, and `--kv-window-border-color`, and on Linux asks the native window for transparent corners when the radius is above zero. Classic and Neo window sizes are saved separately. `./run.sh --neo` builds and launches the Neo bundle.
 
 ## Fixes
 
-- **Linux release builds**: GNU and musl jobs now install GTK, WebKitGTK 4.1, and glib development files. The 0.1.1 `aarch64` build stopped because `glib-2.0.pc` was missing.
+- **Shared Linux audio**: Playback opens the PipeWire or PulseAudio device instead of the ALSA `default` or `hw:` device. Opening the hardware device directly can take a USB interface exclusively and silence every other application.
 
 ## Supported Platforms
 

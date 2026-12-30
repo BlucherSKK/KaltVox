@@ -13,6 +13,7 @@ function makeBootstrap(): BootstrapDto {
       volume: 0.8,
       lastPlaylist: null,
       language: "ru",
+      accentColor: null,
       resolvedLanguage: "ru",
       translations: {
         unknown_artist: "Неизвестен",
@@ -27,6 +28,8 @@ function makeBootstrap(): BootstrapDto {
       windowHeight: 760,
       thumbSize: 36,
       thumbBlur: 0.5,
+      discordRpc: false,
+      discordClientId: "",
       loadError: null,
       blocks: [],
       donutTestMode: "",

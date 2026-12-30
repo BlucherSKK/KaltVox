@@ -204,7 +204,8 @@ impl CoverCache {
 
     pub fn thumbnail_jpeg(&self, path: &Path) -> Option<Vec<u8>> {
         let dir = path.parent();
-        let is_subfolder = dir.is_some_and(|d| self.root.is_some() && self.root.as_deref() != Some(d));
+        let is_subfolder =
+            dir.is_some_and(|d| self.root.is_some() && self.root.as_deref() != Some(d));
         if let Some(jpeg) = self.embedded_thumbnail(path) {
             if is_subfolder {
                 if let Some(d) = dir {

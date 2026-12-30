@@ -15,16 +15,22 @@ export interface CoverMountOptions {
   onLoad?: (img: HTMLImageElement) => void;
 }
 
+function coverFx(blurPx: number | undefined): HTMLDivElement {
+  const blur = Math.min(8, Math.max(0, blurPx ?? 0));
+  const fx = document.createElement("div");
+  fx.className = "neo-cover-fx";
+  if (blur > 0.01) {
+    fx.style.filter = `blur(${blur}px)`;
+    fx.style.transform = "scale(1.08)";
+  }
+  return fx;
+}
+
 export function mountTrackCover(container: HTMLElement, opts: CoverMountOptions): HTMLImageElement {
   container.classList.add("neo-cover-box");
   container.style.background = `linear-gradient(135deg, ${coverColor(opts.fallbackKey)} 0%, #171717 100%)`;
 
-  const fx = document.createElement("div");
-  fx.className = "neo-cover-fx";
-  if (opts.blurPx && opts.blurPx > 0.01) {
-    fx.style.filter = `blur(${opts.blurPx}px)`;
-    fx.style.transform = "scale(1.08)";
-  }
+  const fx = coverFx(opts.blurPx);
 
   const fallback = document.createElement("div");
   fallback.className = "neo-cover-fallback";
@@ -63,7 +69,8 @@ export function mountCollage(
   revOf: (trackIdx: number) => number,
   fallbackKey: string,
   iconSize = 24,
-  onFirstLoad?: (img: HTMLImageElement) => void
+  onFirstLoad?: (img: HTMLImageElement) => void,
+  blurPx = 0
 ): void {
   const first4 = trackIndices.slice(0, 4);
   container.innerHTML = "";
@@ -83,7 +90,10 @@ export function mountCollage(
       });
       grid.appendChild(cell);
     });
-    container.appendChild(grid);
+    container.classList.add("neo-cover-box");
+    const fx = coverFx(blurPx);
+    fx.appendChild(grid);
+    container.appendChild(fx);
   } else if (first4.length > 0) {
     mountTrackCover(container, {
       trackIdx: first4[0],
@@ -91,6 +101,7 @@ export function mountCollage(
       rev: revOf(first4[0]),
       fallbackKey,
       iconSize,
+      blurPx,
       onLoad: onFirstLoad,
     });
   } else {
@@ -99,6 +110,8 @@ export function mountCollage(
     const fallback = document.createElement("div");
     fallback.className = "neo-cover-fallback";
     fallback.innerHTML = iconSvg("musicNote", "rgba(255,255,255,0.52)", iconSize);
-    container.appendChild(fallback);
+    const fx = coverFx(blurPx);
+    fx.appendChild(fallback);
+    container.appendChild(fx);
   }
 }

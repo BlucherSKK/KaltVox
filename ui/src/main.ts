@@ -97,7 +97,9 @@ async function boot(): Promise<void> {
     transport?.render();
     playlistDock?.render(true);
     tracksDock?.syncView(true);
+    tracksDock?.visualizer.redraw();
     syncSideViz();
+    sideViz?.redraw();
   });
 
   store.on("library", () => {

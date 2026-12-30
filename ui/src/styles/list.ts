@@ -64,14 +64,14 @@ export const LIST_CSS = `
 }
 .kv-track-row.is-selected {
   background: var(--kv-row-selected);
-  box-shadow: inset 2px 0 0 var(--kv-amber), inset 0 0 0 1px rgba(255, 177, 67, 0.35);
+  box-shadow: inset 2px 0 0 var(--kv-amber), inset 0 0 0 1px rgba(var(--kv-accent-rgb), 0.35);
 }
 .kv-track-row.is-playing {
   background: var(--kv-row-active);
   box-shadow: inset 3px 0 0 var(--kv-accent);
 }
 .kv-track-row.is-playing.is-selected {
-  box-shadow: inset 3px 0 0 var(--kv-accent), inset 0 0 0 1px rgba(255, 177, 67, 0.47);
+  box-shadow: inset 3px 0 0 var(--kv-accent), inset 0 0 0 1px rgba(var(--kv-accent-rgb), 0.47);
 }
 .kv-track-row.is-dragged {
   opacity: 0.45;

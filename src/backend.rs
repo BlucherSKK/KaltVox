@@ -61,6 +61,7 @@ pub struct ConfigDto {
     pub volume: f32,
     pub last_playlist: Option<String>,
     pub language: Option<String>,
+    pub accent_color: Option<String>,
     pub resolved_language: String,
     pub translations: BTreeMap<String, String>,
     pub available_languages: Vec<LanguageOptionDto>,
@@ -68,6 +69,8 @@ pub struct ConfigDto {
     pub window_height: f32,
     pub thumb_size: f32,
     pub thumb_blur: f32,
+    pub discord_rpc: bool,
+    pub discord_client_id: String,
     pub load_error: Option<String>,
     pub blocks: Vec<BlockDto>,
     pub donut_test_mode: String,
@@ -267,6 +270,7 @@ pub fn config_to_dto(config: &Config) -> ConfigDto {
         volume: config.volume,
         last_playlist: config.last_playlist.clone(),
         language: config.language.clone(),
+        accent_color: config.accent_color.clone(),
         resolved_language: resolved_language.to_string(),
         translations,
         available_languages,
@@ -274,6 +278,8 @@ pub fn config_to_dto(config: &Config) -> ConfigDto {
         window_height: config.window_height,
         thumb_size: config.thumb_size,
         thumb_blur: config.thumb_blur,
+        discord_rpc: config.discord_rpc,
+        discord_client_id: config.discord_client_id.clone(),
         load_error: config.load_error.clone(),
         blocks: config
             .blocks
@@ -458,6 +464,9 @@ enum ActorMsg {
         thumb_size: f32,
         thumb_blur: f32,
         language: Option<String>,
+        accent_color: Option<String>,
+        discord_rpc: bool,
+        discord_client_id: String,
         reply: Sender<Result<ConfigDto, String>>,
     },
     DeleteDatabase,
@@ -467,11 +476,14 @@ enum ActorMsg {
         cover: CoverEdit,
         reply: Sender<Result<(), String>>,
     },
+    GetNeoWindowSize(Sender<Option<(f32, f32)>>),
     RememberWindow {
+        neo: bool,
         width: f32,
         height: f32,
     },
     SaveSync {
+        neo: bool,
         width: Option<f32>,
         height: Option<f32>,
         reply: Sender<()>,
@@ -482,6 +494,7 @@ pub struct AppBackend {
     tx: Sender<ActorMsg>,
     viz: Arc<audio::Viz>,
     playing_flag: Arc<AtomicBool>,
+    neo_style: AtomicBool,
     staged_covers: Mutex<HashMap<u64, Vec<u8>>>,
     next_cover_token: AtomicU64,
 }
@@ -518,6 +531,7 @@ impl AppBackend {
                 let mut config_dirty = false;
                 let mut lib_dirty = false;
                 let mut playback_force_emit = false;
+                let mut discord = crate::discord::Watch::spawn();
 
                 loop {
                     let wait = match rx.recv_timeout(POLL_INTERVAL) {
@@ -635,6 +649,8 @@ impl AppBackend {
                         playback_force_emit = false;
                         let _ = app.emit("kaltvox-playback", cur_playback);
                     }
+
+                    discord.sync(player.discord_view());
                 }
             })
             .expect("failed to spawn kaltvox-player actor thread");
@@ -643,6 +659,7 @@ impl AppBackend {
             tx,
             viz,
             playing_flag,
+            neo_style: AtomicBool::new(false),
             staged_covers: Mutex::new(HashMap::new()),
             next_cover_token: AtomicU64::new(1),
         }
@@ -789,18 +806,36 @@ impl AppBackend {
         });
     }
 
+    pub fn set_neo_style(&self, neo: bool) {
+        self.neo_style.store(neo, Ordering::Relaxed);
+    }
+
+    pub fn is_neo_style(&self) -> bool {
+        self.neo_style.load(Ordering::Relaxed)
+    }
+
+    pub fn saved_neo_window_size(&self) -> Result<Option<(f32, f32)>, String> {
+        self.request(ActorMsg::GetNeoWindowSize)
+    }
+
     pub fn save_settings(
         &self,
         music_dir: String,
         thumb_size: f32,
         thumb_blur: f32,
         language: Option<String>,
+        accent_color: Option<String>,
+        discord_rpc: bool,
+        discord_client_id: String,
     ) -> Result<ConfigDto, String> {
         self.request(|reply| ActorMsg::SaveSettings {
             music_dir,
             thumb_size,
             thumb_blur,
             language,
+            accent_color,
+            discord_rpc,
+            discord_client_id,
             reply,
         })?
     }
@@ -818,8 +853,7 @@ impl AppBackend {
             .ok_or_else(|| {
                 crate::i18n::tr(crate::i18n::active_lang(), "err_track_not_found").to_string()
             })?;
-        let file_name =
-            path.file_name().and_then(|n| n.to_str()).unwrap_or("—").to_string();
+        let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("—").to_string();
         match library::read_track_metadata(&path) {
             Ok(loaded) => {
                 let cover_data_url =
@@ -903,14 +937,18 @@ impl AppBackend {
     }
 
     pub fn remember_window(&self, width: f32, height: f32) {
+        let neo = self.is_neo_style();
         let _ = self.tx.send(ActorMsg::RememberWindow {
+            neo,
             width,
             height,
         });
     }
 
     pub fn save_sync(&self, width: Option<f32>, height: Option<f32>) {
+        let neo = self.is_neo_style();
         let _ = self.request(|reply| ActorMsg::SaveSync {
+            neo,
             width,
             height,
             reply,
@@ -1088,12 +1126,17 @@ fn handle_msg(
             thumb_size,
             thumb_blur,
             language,
+            accent_color,
+            discord_rpc,
+            discord_client_id,
             reply,
         } => {
             player.set_thumb_size(thumb_size.round());
             player.set_thumb_blur((thumb_blur * 10.0).round() / 10.0);
             player.set_music_dir(&music_dir);
             player.set_language(language);
+            player.set_accent_color(accent_color);
+            player.set_discord_rpc(discord_rpc, &discord_client_id);
             player.commit_settings();
             *config_dirty = true;
             *lib_dirty = true;
@@ -1124,18 +1167,27 @@ fn handle_msg(
             *playback_force_emit = true;
             let _ = reply.send(res);
         }
+        ActorMsg::GetNeoWindowSize(reply) => {
+            let size = match (player.config.neo_window_width, player.config.neo_window_height) {
+                (Some(w), Some(h)) => Some((w, h)),
+                _ => None,
+            };
+            let _ = reply.send(size);
+        }
         ActorMsg::RememberWindow {
+            neo,
             width,
             height,
         } => {
-            player.remember_window(width, height);
+            player.remember_window_for_style(neo, width, height);
         }
         ActorMsg::SaveSync {
+            neo,
             width,
             height,
             reply,
         } => {
-            player.save_window_and_config(width, height);
+            player.save_window_and_config_for_style(neo, width, height);
             let _ = reply.send(());
         }
     }

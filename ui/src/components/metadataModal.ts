@@ -54,7 +54,7 @@ export class MetadataModalComponent {
     header.appendChild(titleSpan);
     const closeBtn = document.createElement("button");
     closeBtn.className = "kv-dialog-close";
-    closeBtn.innerHTML = iconSvg("close", "#ffb143", 12);
+    closeBtn.innerHTML = iconSvg("close", "var(--kv-amber)", 12);
     closeBtn.addEventListener("click", () => this.close());
     header.appendChild(closeBtn);
 

@@ -54,3 +54,27 @@ node --test "${test_bundles[@]}"
 
 ./scripts/build-ui.sh
 node --check ui/dist/ui.js
+
+tsc -p ui-neo/tsconfig.json --noEmit
+tsc -p ui-neo/tsconfig.test.json --noEmit
+
+rm -rf ui-neo/dist/tests
+mkdir -p ui-neo/dist/tests
+
+neo_test_bundles=()
+for src in ui-neo/tests/*.test.ts; do
+    base="$(basename "${src}" .test.ts)"
+    out="ui-neo/dist/tests/${base}.test.mjs"
+    "${ESBUILD[@]}" "${src}" \
+        --bundle \
+        --platform=node \
+        --format=esm \
+        --target=node20 \
+        --outfile="${out}"
+    neo_test_bundles+=("${out}")
+done
+
+node --test "${neo_test_bundles[@]}"
+
+./scripts/build-ui.sh --neo
+node --check ui-neo/dist/ui.js

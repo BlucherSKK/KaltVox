@@ -126,8 +126,20 @@ export const api = {
     musicDir: string,
     thumbSize: number,
     thumbBlur: number,
-    language: string | null
-  ) => invoke<ConfigDto>("save_settings", { musicDir, thumbSize, thumbBlur, language }),
+    language: string | null,
+    accentColor: string | null,
+    discordRpc: boolean,
+    discordClientId: string
+  ) =>
+    invoke<ConfigDto>("save_settings", {
+      musicDir,
+      thumbSize,
+      thumbBlur,
+      language,
+      accentColor,
+      discordRpc,
+      discordClientId,
+    }),
   deleteDatabase: () => invoke<void>("delete_database"),
   pickMusicFolder: () => invoke<string | null>("pick_music_folder"),
   pickCoverImage: () => invoke<PickedCoverDto | null>("pick_cover_image"),

@@ -37,6 +37,9 @@ paru -S kaltvox-bin
 # Aus dem Quellcode kompilieren
 paru -S kaltvox
 # oder yay -S kaltvox
+
+# Optionaler dunkler UI-Stil im Spotify-Look (ersetzt ~/.config/kaltvox/ui.js)
+paru -S kaltvox-style-neo
 ```
 
 ## Aus dem Quellcode bauen
@@ -59,6 +62,7 @@ Für die Entwicklung baut `./run.sh` das modulare TypeScript-Frontend unter `ui/
 
 ```bash
 ./run.sh
+./run.sh --neo
 ./run.sh --features test_donat_scan
 ```
 
@@ -78,6 +82,8 @@ Für die Entwicklung baut `./run.sh` das modulare TypeScript-Frontend unter `ui/
 - **Windows**: `%APPDATA%\kaltvox\config.xml`, `%APPDATA%\kaltvox\ui.js`, `%APPDATA%\kaltvox\library.redb`
 
 Bei Client-Builds liegt die minifizierte `ui.js` direkt neben `config.xml` und `library.redb` und wird zur Laufzeit geladen. Fehlt `ui.js` beim ersten Start, schreibt KaltVox automatisch das eingebettete Standard-Bundle dorthin (löschen, um es neu zu erzeugen). Die TypeScript-Quellen sind sauber auf Module unter `ui/src/` verteilt (`api.ts`, `state.ts`, `layout.ts`, `styles.ts`, `components/*.ts`).
+
+Ein alternativer dunkler UI-Stil im Spotify-Stil liegt in `ui-neo/` (Build: `./scripts/build-ui.sh --neo`, Start: `./run.sh --neo`). Unter Arch Linux installiert `kaltvox-style-neo` ihn nach `~/.config/kaltvox/ui.js` (Rückgängig: `kaltvox-style-neo --restore`).
 
 Die Standard-Unschärfe für Miniaturansichten bei der Erstinstallation beträgt `0.5 px` (`<thumbBlur>0.5</thumbBlur>`). Die Standardvorlage liegt in `src/default_config.xml`.
 

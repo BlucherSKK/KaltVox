@@ -27,6 +27,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use realfft::{RealFftPlanner, RealToComplex, num_complex::Complex};
+use rodio::cpal::traits::{DeviceTrait, HostTrait};
+use rodio::cpal::{self, BufferSize};
 use rodio::source::{SeekError, Source};
 use rodio::{Decoder, DeviceSinkBuilder, MixerDeviceSink, Player, Sample};
 
@@ -275,7 +277,7 @@ impl Engine {
         if self.player.is_some() || self.error.is_some() {
             return;
         }
-        match DeviceSinkBuilder::open_default_sink() {
+        match open_shared_sink() {
             Ok(output) => {
                 let player = Player::connect_new(&output.mixer());
                 self._output = Some(output);
@@ -363,6 +365,75 @@ impl Engine {
             player.stop();
         }
         self.viz.clear();
+    }
+}
+
+/// Opens a playback stream that shares the sound card with other applications.
+///
+/// rodio's `open_default_sink` uses the ALSA `default` PCM and, if that fails,
+/// every other PCM including `hw:`. When `default` is not the PipeWire plugin it
+/// opens the sound card directly. A USB interface without a mixer accepts only
+/// one client, PipeWire then reports the device busy, and every other
+/// application goes silent. Playback stays on the `pipewire` or `pulse` PCM.
+fn open_shared_sink() -> Result<MixerDeviceSink, String> {
+    let host = cpal::default_host();
+    let enumerated = host.output_devices().map_err(|e| e.to_string())?;
+    let mut candidates: Vec<(u8, String, cpal::Device)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    for device in host.default_output_device().into_iter().chain(enumerated) {
+        let pcm_id = device_pcm_id(&device);
+        if !seen.insert(pcm_id.clone()) || !pcm_is_shared(&pcm_id) {
+            continue;
+        }
+        candidates.push((pcm_rank(&pcm_id), pcm_id, device));
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut last_err: Option<String> = None;
+    for (_, pcm_id, device) in candidates {
+        match open_device_sink(device) {
+            Ok(sink) => return Ok(sink),
+            Err(err) => last_err = Some(format!("{pcm_id}: {err}")),
+        }
+    }
+
+    Err(last_err.unwrap_or_else(|| "No audio device".to_string()))
+}
+
+fn open_device_sink(device: cpal::Device) -> Result<MixerDeviceSink, String> {
+    // A fixed period makes the PipeWire ALSA plugin reject the stream and sends
+    // rodio on to the next PCM, which is the exclusive hardware device.
+    DeviceSinkBuilder::from_device(device)
+        .map_err(|e| e.to_string())?
+        .with_buffer_size(BufferSize::Default)
+        .open_sink_or_fallback()
+        .map_err(|e| e.to_string())
+}
+
+fn device_pcm_id(device: &cpal::Device) -> String {
+    device.description().ok().and_then(|desc| desc.driver().map(str::to_owned)).unwrap_or_default()
+}
+
+/// `true` when opening this PCM goes through a sound server instead of the card.
+fn pcm_is_shared(pcm_id: &str) -> bool {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pcm_id;
+        true
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        matches!(pcm_id.trim().to_ascii_lowercase().as_str(), "pipewire" | "pulse")
+    }
+}
+
+fn pcm_rank(pcm_id: &str) -> u8 {
+    match pcm_id.trim().to_ascii_lowercase().as_str() {
+        "pipewire" => 0,
+        "pulse" => 1,
+        _ => 2,
     }
 }
 
@@ -475,6 +546,29 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn shared_pcm_rejects_direct_hardware_devices() {
+        #[cfg(target_os = "linux")]
+        {
+            assert!(pcm_is_shared("pipewire"));
+            assert!(pcm_is_shared("pulse"));
+            assert!(!pcm_is_shared("default"));
+            assert!(!pcm_is_shared("sysdefault"));
+            assert!(!pcm_is_shared(""));
+            assert!(!pcm_is_shared("null"));
+            assert!(!pcm_is_shared("jack"));
+            assert!(!pcm_is_shared("hw:0,0"));
+            assert!(!pcm_is_shared("hw:CARD=U192k,DEV=0"));
+            assert!(!pcm_is_shared("plughw:CARD=U192k,DEV=0"));
+            assert_eq!(pcm_rank("pipewire"), 0);
+            assert!(pcm_rank("pulse") > pcm_rank("pipewire"));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert!(pcm_is_shared("hw:0,0"));
         }
     }
 

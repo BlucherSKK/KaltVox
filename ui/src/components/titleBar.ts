@@ -60,7 +60,11 @@ export class TitleBarComponent {
       if (store.settingsOpen) {
         const snap = store.settingsSnapshot;
         if (snap) {
+          store.config.thumbSize = snap.thumbSize;
+          store.config.thumbBlur = snap.thumbBlur;
+          store.config.accentColor = snap.accentColor;
           void api.revertThumbSettings(snap.thumbSize, snap.thumbBlur);
+          store.emit("config");
         }
         store.closeSettings();
       } else {
@@ -82,7 +86,7 @@ export class TitleBarComponent {
 
     const minBtn = makeChromeBtn("min", "#f3e6d0", store.t("window_minimize"), () => void win.minimize());
     const maxBtn = makeChromeBtn("max", "#f3e6d0", store.t("window_maximize"), () => void win.toggleMaximize());
-    const closeBtn = makeChromeBtn("close", "#ffb143", store.t("window_close"), () => void win.close());
+    const closeBtn = makeChromeBtn("close", "var(--kv-amber)", store.t("window_close"), () => void win.close());
     this.minBtn = minBtn;
     this.maxBtn = maxBtn;
     this.closeBtn = closeBtn;

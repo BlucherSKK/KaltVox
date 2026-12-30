@@ -139,20 +139,12 @@ pub fn move_sidebar_rows(
 }
 
 #[tauri::command]
-pub fn preview_thumb_settings(
-    backend: State<'_, AppBackend>,
-    thumb_size: f32,
-    thumb_blur: f32,
-) {
+pub fn preview_thumb_settings(backend: State<'_, AppBackend>, thumb_size: f32, thumb_blur: f32) {
     backend.preview_thumb_settings(thumb_size, thumb_blur);
 }
 
 #[tauri::command]
-pub fn revert_thumb_settings(
-    backend: State<'_, AppBackend>,
-    thumb_size: f32,
-    thumb_blur: f32,
-) {
+pub fn revert_thumb_settings(backend: State<'_, AppBackend>, thumb_size: f32, thumb_blur: f32) {
     backend.revert_thumb_settings(thumb_size, thumb_blur);
 }
 
@@ -164,10 +156,58 @@ pub fn save_settings(
     thumb_size: f32,
     thumb_blur: f32,
     language: Option<String>,
+    accent_color: Option<String>,
+    discord_rpc: bool,
+    discord_client_id: String,
 ) -> Result<ConfigDto, String> {
-    let dto = backend.save_settings(music_dir, thumb_size, thumb_blur, language)?;
+    let dto = backend.save_settings(
+        music_dir,
+        thumb_size,
+        thumb_blur,
+        language,
+        accent_color,
+        discord_rpc,
+        discord_client_id,
+    )?;
     tray.refresh();
     Ok(dto)
+}
+
+#[tauri::command]
+pub fn apply_style_window_size(
+    window: tauri::WebviewWindow,
+    backend: State<'_, AppBackend>,
+    style: String,
+    default_width: f64,
+    default_height: f64,
+) -> Result<(), String> {
+    let neo = style.eq_ignore_ascii_case("neo");
+    backend.set_neo_style(neo);
+    if !neo {
+        return Ok(());
+    }
+    let saved = backend.saved_neo_window_size().ok().flatten();
+    let (mut target_w, mut target_h) = match saved {
+        Some((w, h)) => (w as f64, h as f64),
+        None => (default_width, default_height),
+    };
+    if let Some(monitor) =
+        window.current_monitor().ok().flatten().or_else(|| window.primary_monitor().ok().flatten())
+    {
+        let scale = monitor.scale_factor().max(0.1);
+        let work = monitor.work_area().size;
+        let avail_w = work.width as f64 / scale;
+        let avail_h = work.height as f64 / scale;
+        if avail_w > 0.0 && avail_h > 0.0 {
+            target_w = target_w.min(avail_w).max(640.0_f64.min(avail_w));
+            target_h = target_h.min(avail_h).max(480.0_f64.min(avail_h));
+        }
+    }
+    let _ = window.set_size(tauri::LogicalSize::new(target_w.round(), target_h.round()));
+    if saved.is_none() {
+        let _ = window.center();
+    }
+    Ok(())
 }
 
 #[tauri::command]

@@ -334,6 +334,8 @@ export class NeoStore {
       thumbBlur: this.config.thumbBlur,
       language: this.config.language,
       accentColor: this.config.accentColor ?? null,
+      discordRpc: this.config.discordRpc,
+      discordClientId: this.config.discordClientId,
     };
     this.settingsOpen = true;
     this.contextMenu = null;

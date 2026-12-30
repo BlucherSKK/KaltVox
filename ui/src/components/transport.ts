@@ -36,7 +36,7 @@ export class TransportComponent {
 
     const prevBtn = makeTrBtn("prev", "#f3e6d0", () => void api.prevTrack());
     this.prevBtn = prevBtn;
-    this.playBtn = makeTrBtn("play", "#ff9f1c", () => void api.togglePlay());
+    this.playBtn = makeTrBtn("play", "var(--kv-accent)", () => void api.togglePlay());
     const nextBtn = makeTrBtn("next", "#f3e6d0", () => void api.nextTrack());
     this.nextBtn = nextBtn;
     btns.append(prevBtn, this.playBtn, nextBtn);
@@ -122,7 +122,7 @@ export class TransportComponent {
     const p = this.store.playback;
     if (this.lastPlaying !== p.playing) {
       this.lastPlaying = p.playing;
-      this.playBtn.innerHTML = iconSvg(p.playing ? "pause" : "play", "#ff9f1c", 16);
+      this.playBtn.innerHTML = iconSvg(p.playing ? "pause" : "play", "var(--kv-accent)", 16);
     }
 
     const dur = p.durationSecs > 0 ? p.durationSecs : 0;

@@ -128,7 +128,9 @@ export const api = {
     thumbSize: number,
     thumbBlur: number,
     language: string | null,
-    accentColor: string | null
+    accentColor: string | null,
+    discordRpc: boolean,
+    discordClientId: string
   ) =>
     invoke<ConfigDto>("save_settings", {
       musicDir,
@@ -136,6 +138,8 @@ export const api = {
       thumbBlur,
       language,
       accentColor,
+      discordRpc,
+      discordClientId,
     }),
   applyStyleWindowSize: (style: string, defaultWidth: number, defaultHeight: number) =>
     invoke<void>("apply_style_window_size", { style, defaultWidth, defaultHeight }),

@@ -16,6 +16,7 @@ export const BASE_CSS = `
   --kv-text-muted: #a89880;
   --kv-amber: #ffb143;
   --kv-accent: #ff9f1c;
+  --kv-accent-rgb: 255, 159, 28;
   --kv-scroll-thumb: #6e6254;
   --kv-scroll-thumb-hover: #857766;
   --kv-dark-ink: #1c1208;

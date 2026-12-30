@@ -248,9 +248,9 @@ export function updateCheckRowVisual(row: HTMLDivElement, membership: PlaylistMe
   const box = row.querySelector<HTMLDivElement>(".kv-checkbox");
   if (!box) return;
   if (membership === "all") {
-    box.innerHTML = `<svg viewBox="0 0 14 14" width="12" height="12"><polyline points="2,7 5.5,10.5 12,3" fill="none" stroke="#ff9f1c" stroke-width="2"/></svg>`;
+    box.innerHTML = `<svg viewBox="0 0 14 14" width="12" height="12"><polyline points="2,7 5.5,10.5 12,3" fill="none" stroke="var(--kv-accent)" stroke-width="2"/></svg>`;
   } else if (membership === "some") {
-    box.innerHTML = `<svg viewBox="0 0 14 14" width="12" height="12"><line x1="2.5" y1="7" x2="11.5" y2="7" stroke="#ffb143" stroke-width="2"/></svg>`;
+    box.innerHTML = `<svg viewBox="0 0 14 14" width="12" height="12"><line x1="2.5" y1="7" x2="11.5" y2="7" stroke="var(--kv-amber)" stroke-width="2"/></svg>`;
   } else {
     box.innerHTML = "";
   }

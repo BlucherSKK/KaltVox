@@ -335,11 +335,9 @@ mod tests {
         assert_eq!(codes, sorted, "LANGUAGES must be sorted and unique");
 
         let en_keys: BTreeSet<&str> = en::STRINGS.iter().map(|(k, _)| *k).collect();
-        assert_eq!(en_keys.len(), 97);
-        let en_placeholders: BTreeMap<&str, BTreeSet<String>> = en::STRINGS
-            .iter()
-            .map(|(k, v)| (*k, extract_placeholders(v)))
-            .collect();
+        assert_eq!(en_keys.len(), 108);
+        let en_placeholders: BTreeMap<&str, BTreeSet<String>> =
+            en::STRINGS.iter().map(|(k, v)| (*k, extract_placeholders(v))).collect();
 
         for lp in LANGUAGES {
             assert!(!lp.native_name.trim().is_empty(), "empty native_name for {}", lp.code);
@@ -380,7 +378,10 @@ mod tests {
         assert_eq!(parse_locale("POSIX"), None);
         assert_eq!(parse_locale("xx_ZZ"), None);
 
-        assert_eq!(detect_from_env_values(Some("de_DE.UTF-8"), Some("fr_FR"), Some("ru_RU"), None), "de");
+        assert_eq!(
+            detect_from_env_values(Some("de_DE.UTF-8"), Some("fr_FR"), Some("ru_RU"), None),
+            "de"
+        );
         assert_eq!(detect_from_env_values(None, Some("fr_FR.UTF-8"), Some("ru_RU"), None), "fr");
         assert_eq!(detect_from_env_values(None, None, Some("C.UTF-8"), Some("ru:en")), "en");
         assert_eq!(detect_from_env_values(None, None, Some("POSIX"), None), "en");

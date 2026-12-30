@@ -409,7 +409,8 @@ export class PlaylistViewComponent {
       (img) => {
         const sampled = sampleCoverRgb(img);
         if (sampled) this.store.setAmbientRgb(sampled);
-      }
+      },
+      this.thumbBlur
     );
 
     const totalSecs = entries.reduce(

@@ -79,7 +79,9 @@ export class PlaylistsGridComponent {
         coverGen,
         (tIdx) => this.store.coverRev(tIdx),
         p.name,
-        40
+        40,
+        undefined,
+        this.store.config.thumbBlur
       );
 
       const playFab = document.createElement("button");

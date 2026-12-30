@@ -76,10 +76,15 @@ pub struct Config {
     pub volume: f32,
     pub last_playlist: Option<String>,
     pub language: Option<String>,
+    pub accent_color: Option<String>,
     pub window_width: f32,
     pub window_height: f32,
+    pub neo_window_width: Option<f32>,
+    pub neo_window_height: Option<f32>,
     pub thumb_size: f32,
     pub thumb_blur: f32,
+    pub discord_rpc: bool,
+    pub discord_client_id: String,
     pub blocks: Vec<Block>,
     pub path: PathBuf,
     pub load_error: Option<String>,
@@ -133,9 +138,18 @@ pub fn config_path() -> PathBuf {
 
 pub fn ui_js_path() -> PathBuf {
     if cfg!(feature = "testui") {
+        if let Ok(raw) = std::env::var("KALTVOX_UI_JS") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui").join("dist").join("ui.js")
     } else {
-        config_path().parent().map(|dir| dir.join("ui.js")).unwrap_or_else(|| PathBuf::from("ui.js"))
+        config_path()
+            .parent()
+            .map(|dir| dir.join("ui.js"))
+            .unwrap_or_else(|| PathBuf::from("ui.js"))
     }
 }
 
@@ -246,10 +260,28 @@ impl Config {
         push_text(&mut out, "volume", &fmt_num(self.volume), 2);
         push_text(&mut out, "lastPlaylist", self.last_playlist.as_deref().unwrap_or(""), 2);
         push_text(&mut out, "language", self.language.as_deref().unwrap_or(""), 2);
+        push_text(&mut out, "accentColor", self.accent_color.as_deref().unwrap_or(""), 2);
         push_text(&mut out, "windowWidth", &fmt_num(self.window_width), 2);
         push_text(&mut out, "windowHeight", &fmt_num(self.window_height), 2);
+        if let Some(w) = self.neo_window_width {
+            push_text(&mut out, "neoWindowWidth", &fmt_num(w), 2);
+        }
+        if let Some(h) = self.neo_window_height {
+            push_text(&mut out, "neoWindowHeight", &fmt_num(h), 2);
+        }
         push_text(&mut out, "thumbSize", &fmt_num(self.thumb_size), 2);
         push_text(&mut out, "thumbBlur", &fmt_num(self.thumb_blur), 2);
+        push_text(
+            &mut out,
+            "discordRpc",
+            if self.discord_rpc {
+                "true"
+            } else {
+                "false"
+            },
+            2,
+        );
+        push_text(&mut out, "discordClientId", &self.discord_client_id, 2);
         out.push_str("  </session>\n");
         let mut blocks = self.blocks.clone();
         blocks.sort_by_key(|block| draw_rank(&block.name));
@@ -275,16 +307,43 @@ impl Config {
     }
 }
 
+pub fn normalize_accent_color(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("default")
+        || trimmed.eq_ignore_ascii_case("auto")
+    {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "green" | "orange" | "blue" | "purple" | "rose" | "cyan" | "gold" => return Some(lower),
+        _ => {}
+    }
+    if lower.len() == 7
+        && lower.starts_with('#')
+        && lower.as_bytes()[1..].iter().all(|b| b.is_ascii_hexdigit())
+    {
+        return Some(lower);
+    }
+    None
+}
+
 fn broken(path: PathBuf, error: String) -> Config {
     Config {
         music_dir: None,
         volume: 0.8,
         last_playlist: None,
         language: None,
+        accent_color: None,
         window_width: 1280.0,
         window_height: 760.0,
+        neo_window_width: None,
+        neo_window_height: None,
         thumb_size: 36.0,
         thumb_blur: 0.5,
+        discord_rpc: false,
+        discord_client_id: String::new(),
         blocks: Vec::new(),
         path,
         load_error: Some(error),
@@ -347,10 +406,15 @@ fn parse_document(text: &str) -> Result<Config, String> {
         volume: 0.8,
         last_playlist: None,
         language: None,
+        accent_color: None,
         window_width: 1280.0,
         window_height: 760.0,
+        neo_window_width: None,
+        neo_window_height: None,
         thumb_size: 36.0,
         thumb_blur: 0.5,
+        discord_rpc: false,
+        discord_client_id: String::new(),
         blocks: Vec::new(),
         path: PathBuf::new(),
         load_error: None,
@@ -398,6 +462,9 @@ fn apply_tree(cfg: &mut Config, text: &str) -> Result<(), String> {
                             Some(value.to_string())
                         };
                     }
+                    "accentColor" => {
+                        cfg.accent_color = normalize_accent_color(value);
+                    }
                     "windowWidth" => {
                         if let Ok(width) = value.parse::<f32>() {
                             cfg.window_width = width.clamp(640.0, 8000.0);
@@ -406,6 +473,16 @@ fn apply_tree(cfg: &mut Config, text: &str) -> Result<(), String> {
                     "windowHeight" => {
                         if let Ok(height) = value.parse::<f32>() {
                             cfg.window_height = height.clamp(480.0, 8000.0);
+                        }
+                    }
+                    "neoWindowWidth" => {
+                        if let Ok(width) = value.parse::<f32>() {
+                            cfg.neo_window_width = Some(width.clamp(640.0, 8000.0));
+                        }
+                    }
+                    "neoWindowHeight" => {
+                        if let Ok(height) = value.parse::<f32>() {
+                            cfg.neo_window_height = Some(height.clamp(480.0, 8000.0));
                         }
                     }
                     "thumbSize" => {
@@ -417,6 +494,21 @@ fn apply_tree(cfg: &mut Config, text: &str) -> Result<(), String> {
                         if let Ok(blur) = value.parse::<f32>() {
                             cfg.thumb_blur = blur.clamp(0.0, 8.0);
                         }
+                    }
+                    "discordRpc" => {
+                        cfg.discord_rpc = matches!(
+                            value.to_ascii_lowercase().as_str(),
+                            "1" | "true" | "yes" | "on"
+                        );
+                    }
+                    "discordClientId" => {
+                        let digits: String =
+                            value.chars().filter(|ch| ch.is_ascii_digit()).collect();
+                        cfg.discord_client_id = if (17..=20).contains(&digits.len()) {
+                            digits
+                        } else {
+                            String::new()
+                        };
                     }
                     _ => {}
                 }
@@ -728,19 +820,34 @@ mod tests {
         cfg.volume = 0.42;
         cfg.last_playlist = Some("Night & Bus".into());
         cfg.language = Some("de".into());
+        cfg.accent_color = Some("cyan".into());
         cfg.window_width = 1400.0;
         cfg.window_height = 800.0;
+        cfg.neo_window_width = Some(1360.0);
+        cfg.neo_window_height = Some(740.0);
         cfg.thumb_size = 52.0;
         cfg.thumb_blur = 1.5;
+        cfg.discord_rpc = true;
+        cfg.discord_client_id = "123456789012345678".into();
         let again = parse_overlay(&cfg.to_xml()).unwrap();
         assert_eq!(again.music_dir, cfg.music_dir);
         assert!((again.volume - 0.42).abs() < 0.001);
         assert_eq!(again.last_playlist.as_deref(), Some("Night & Bus"));
         assert_eq!(again.language.as_deref(), Some("de"));
+        assert_eq!(again.accent_color.as_deref(), Some("cyan"));
         assert_eq!(again.window_width, 1400.0);
         assert_eq!(again.window_height, 800.0);
+        assert_eq!(again.neo_window_width, Some(1360.0));
+        assert_eq!(again.neo_window_height, Some(740.0));
         assert!((again.thumb_size - 52.0).abs() < 0.01);
         assert!((again.thumb_blur - 1.5).abs() < 0.01);
+        assert!(again.discord_rpc);
+        assert_eq!(again.discord_client_id, "123456789012345678");
+        assert_eq!(normalize_accent_color("default"), None);
+        assert_eq!(normalize_accent_color("AUTO"), None);
+        assert_eq!(normalize_accent_color("Purple"), Some("purple".into()));
+        assert_eq!(normalize_accent_color("#1ED760"), Some("#1ed760".into()));
+        assert_eq!(normalize_accent_color("invalid"), None);
         assert_eq!(
             again.block("playlistDok").unwrap().props.get("border").map(String::as_str),
             Some("2")
@@ -753,6 +860,8 @@ mod tests {
         assert!((cfg.thumb_blur - 0.5).abs() < 0.001);
         assert!(cfg.music_dir.is_none());
         assert!(cfg.last_playlist.is_none());
+        assert!(!cfg.discord_rpc);
+        assert!(cfg.discord_client_id.is_empty());
     }
 
     #[test]

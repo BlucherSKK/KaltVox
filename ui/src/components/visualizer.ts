@@ -1,8 +1,9 @@
 // Copyright (C) 2026 BlucherSKK <rus.bondarenko2007@gmail.com>
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+import { resolveClassicAccent } from "../accent";
 import { api } from "../api";
-import { BANDS, bandCenterHz, formatFreqLabel, formatFreqTooltip, parseRgba, rgbaCss } from "../format";
+import { BANDS, bandCenterHz, formatFreqLabel, formatFreqTooltip } from "../format";
 import { findBlock } from "../layout";
 import type { AppStore } from "../state";
 
@@ -98,6 +99,10 @@ export class VisualizerComponent {
     }
   }
 
+  redraw(): void {
+    this.draw();
+  }
+
   destroy(): void {
     this.stop();
     this.tooltip.remove();
@@ -163,7 +168,10 @@ export class VisualizerComponent {
     ctx.clearRect(0, 0, w, h);
 
     const winBlock = findBlock(this.store.config, "window");
-    const accent = rgbaCss(parseRgba(winBlock?.props.accent) ?? [0xff, 0x9f, 0x1c, 0xff]);
+    const accent = resolveClassicAccent(
+      this.store.config.accentColor,
+      winBlock?.props.accent
+    ).accent;
     const trackBg = "#120e0b";
     const muted = "#a89880";
     const tickColor = "#6e6254";

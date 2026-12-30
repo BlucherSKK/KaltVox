@@ -20,12 +20,14 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-./scripts/build-ui.sh
-
+neo=0
 features="testui"
 cargo_args=()
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --neo)
+            neo=1
+            ;;
         --features)
             shift
             if [ "$#" -eq 0 ]; then
@@ -43,5 +45,13 @@ while [ "$#" -gt 0 ]; do
     esac
     shift
 done
+
+if [ "${neo}" -eq 1 ]; then
+    ./scripts/build-ui.sh --neo
+    export KALTVOX_UI_JS="${PWD}/ui-neo/dist/ui.js"
+else
+    ./scripts/build-ui.sh
+    unset KALTVOX_UI_JS
+fi
 
 exec cargo run --features "${features}" "${cargo_args[@]}"

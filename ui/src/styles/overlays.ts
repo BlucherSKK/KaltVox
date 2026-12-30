@@ -340,4 +340,28 @@ export const OVERLAYS_CSS = `
   padding-top: 4px;
   min-height: 18px;
 }
+
+.kv-accent-grid {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 8px;
+  margin-top: 6px;
+  padding: 4px 4px 2px 4px;
+}
+.kv-accent-swatch {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  flex-shrink: 0;
+  border: 1px solid rgba(0, 0, 0, 0.45);
+  cursor: pointer;
+}
+.kv-accent-swatch:hover {
+  outline: 1px solid var(--kv-text-sec);
+  outline-offset: 1px;
+}
+.kv-accent-swatch.is-selected {
+  outline: 2px solid var(--kv-text);
+  outline-offset: 1px;
+}
 `;

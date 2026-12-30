@@ -402,6 +402,10 @@ export const SHELL_CSS = `
   grid-template-rows: 1fr 1fr;
   background: #202020;
 }
+.neo-cover-fx > .neo-collage-mini {
+  position: absolute;
+  inset: 0;
+}
 .neo-collage-cell {
   width: 100%;
   height: 100%;

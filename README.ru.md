@@ -37,6 +37,9 @@ paru -S kaltvox-bin
 # Сборка из исходников
 paru -S kaltvox
 # или yay -S kaltvox
+
+# Опциональный тёмный стиль интерфейса в духе Spotify (подменяет ~/.config/kaltvox/ui.js)
+paru -S kaltvox-style-neo
 ```
 
 ## Сборка из исходников
@@ -59,6 +62,7 @@ cargo run --release
 
 ```bash
 ./run.sh
+./run.sh --neo
 ./run.sh --features test_donat_scan
 ```
 
@@ -78,6 +82,8 @@ cargo run --release
 - **Windows**: `%APPDATA%\kaltvox\config.xml`, `%APPDATA%\kaltvox\ui.js`, `%APPDATA%\kaltvox\library.redb`
 
 У клиента минифицированный `ui.js` лежит рядом с `config.xml` и `library.redb` и подгружается напрямую с диска при запуске. При первом запуске (если `ui.js` отсутствует) KaltVox автоматически записывает туда встроенный бандл по умолчанию (удалите файл, чтобы пересоздать его). Исходники интерфейса на TypeScript разбиты по модулям в `ui/src/` (`api.ts`, `state.ts`, `layout.ts`, `styles.ts`, `components/*.ts`).
+
+Отдельный тёмный стиль в духе десктопного Spotify (без сетевых функций и аккаунтов) находится в `ui-neo/` (сборка: `./scripts/build-ui.sh --neo`, запуск: `./run.sh --neo`). В AUR пакет `kaltvox-style-neo` подменяет `~/.config/kaltvox/ui.js` (откат: `kaltvox-style-neo --restore`).
 
 Значение размытия миниатюр по умолчанию при установке — `0.5 px` (`<thumbBlur>0.5</thumbBlur>`). Шаблон конфигурации по умолчанию находится в `src/default_config.xml`.
 

@@ -16,6 +16,7 @@ export interface ConfigDto {
   volume: number;
   lastPlaylist: string | null;
   language: string | null;
+  accentColor: string | null;
   resolvedLanguage: string;
   translations: Record<string, string>;
   availableLanguages: LanguageOptionDto[];
@@ -23,6 +24,8 @@ export interface ConfigDto {
   windowHeight: number;
   thumbSize: number;
   thumbBlur: number;
+  discordRpc: boolean;
+  discordClientId: string;
   loadError: string | null;
   blocks: BlockDto[];
   donutTestMode: "" | "scan" | "cache";
@@ -175,6 +178,9 @@ export interface SettingsSnapshot {
   thumbSize: number;
   thumbBlur: number;
   language: string | null;
+  accentColor: string | null;
+  discordRpc: boolean;
+  discordClientId: string;
 }
 
 export interface PlaylistDragState {

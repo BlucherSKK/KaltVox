@@ -18,6 +18,8 @@ export class SettingsModalComponent {
   private blurDraft = 0.5;
   private langDraft = "";
   private accentDraft = "";
+  private rpcDraft = false;
+  private rpcIdDraft = "";
 
   constructor(store: NeoStore) {
     this.store = store;
@@ -36,12 +38,16 @@ export class SettingsModalComponent {
       thumbBlur: this.store.config.thumbBlur,
       language: this.store.config.language,
       accentColor: this.store.config.accentColor ?? null,
+      discordRpc: this.store.config.discordRpc,
+      discordClientId: this.store.config.discordClientId,
     };
     this.musicDraft = snap.musicDir ?? "";
     this.sizeDraft = Math.round(snap.thumbSize);
     this.blurDraft = Math.round(snap.thumbBlur * 10) / 10;
     this.langDraft = snap.language ?? "";
     this.accentDraft = snap.accentColor ?? "";
+    this.rpcDraft = snap.discordRpc;
+    this.rpcIdDraft = snap.discordClientId;
 
     const scrim = document.createElement("div");
     scrim.className = "neo-scrim";
@@ -234,6 +240,8 @@ export class SettingsModalComponent {
       })
     );
 
+    scroll.appendChild(this.buildDiscordFields());
+
     const footer = document.createElement("div");
     footer.className = "neo-dialog-footer";
 
@@ -266,7 +274,9 @@ export class SettingsModalComponent {
         this.sizeDraft,
         this.blurDraft,
         this.langDraft || null,
-        this.accentDraft || null
+        this.accentDraft || null,
+        this.rpcDraft,
+        this.rpcIdDraft
       );
       this.store.closeSettings();
       this.destroy();
@@ -388,6 +398,55 @@ export class SettingsModalComponent {
     this.langBtn = null;
     this.scrim?.remove();
     this.scrim = null;
+  }
+
+  private buildDiscordFields(): HTMLElement {
+    const wrap = document.createElement("div");
+    wrap.style.marginTop = "16px";
+
+    const row = document.createElement("div");
+    row.className = "neo-check-row";
+    row.style.padding = "0";
+    row.setAttribute("role", "checkbox");
+    const box = document.createElement("div");
+    box.className = "neo-checkbox";
+    const nameEl = document.createElement("span");
+    nameEl.className = "neo-check-name";
+    nameEl.textContent = this.store.t("settings_discord_rpc");
+    row.append(box, nameEl);
+    const paint = () => {
+      row.classList.toggle("is-all", this.rpcDraft);
+      row.setAttribute("aria-checked", this.rpcDraft ? "true" : "false");
+      box.innerHTML = this.rpcDraft ? iconSvg("check", "currentColor", 11) : "";
+    };
+    paint();
+    row.addEventListener("click", () => {
+      this.rpcDraft = !this.rpcDraft;
+      paint();
+    });
+
+    const idField = document.createElement("div");
+    idField.className = "neo-field";
+    idField.style.marginTop = "8px";
+    const idLabel = document.createElement("div");
+    idLabel.className = "neo-field-label";
+    idLabel.textContent = this.store.t("settings_discord_app_id");
+    const idInput = document.createElement("input");
+    idInput.type = "text";
+    idInput.inputMode = "numeric";
+    idInput.autocomplete = "off";
+    idInput.spellcheck = false;
+    idInput.maxLength = 20;
+    idInput.placeholder = "17–20";
+    idInput.value = this.rpcIdDraft;
+    idInput.addEventListener("input", () => {
+      const digits = idInput.value.replace(/\D/g, "").slice(0, 20);
+      if (idInput.value !== digits) idInput.value = digits;
+      this.rpcIdDraft = digits;
+    });
+    idField.append(idLabel, idInput);
+    wrap.append(row, idField);
+    return wrap;
   }
 
   private buildSlider(

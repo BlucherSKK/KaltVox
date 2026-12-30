@@ -37,6 +37,9 @@ paru -S kaltvox-bin
 # Build from source
 paru -S kaltvox
 # or yay -S kaltvox
+
+# Optional dark Spotify-inspired UI style (replaces ~/.config/kaltvox/ui.js)
+paru -S kaltvox-style-neo
 ```
 
 ## Building from Source
@@ -59,6 +62,7 @@ For local UI development, `./run.sh` automatically compiles the modular TypeScri
 
 ```bash
 ./run.sh
+./run.sh --neo
 ./run.sh --features test_donat_scan
 ```
 
@@ -78,6 +82,8 @@ For local UI development, `./run.sh` automatically compiles the modular TypeScri
 - **Windows**: `%APPDATA%\kaltvox\config.xml`, `%APPDATA%\kaltvox\ui.js`, `%APPDATA%\kaltvox\library.redb`
 
 On client builds, the minified `ui.js` bundle sits right next to `config.xml` and `library.redb` and is loaded from disk at runtime. If `ui.js` is missing on first run, KaltVox automatically writes the embedded default bundle there (delete `ui.js` to regenerate the default). The TypeScript sources are split into focused modules under `ui/src/` (`api.ts`, `state.ts`, `layout.ts`, `styles.ts`, `components/*.ts`).
+
+An alternative dark, Spotify-inspired local UI style lives in `ui-neo/` (built with `./scripts/build-ui.sh --neo` and launched via `./run.sh --neo`). On Arch Linux, `kaltvox-style-neo` installs it into `~/.config/kaltvox/ui.js` (with `kaltvox-style-neo --restore` to revert).
 
 Default thumbnail blur on fresh install is `0.5 px` (`<thumbBlur>0.5</thumbBlur>`). Defaults live in `src/default_config.xml`.
 

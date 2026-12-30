@@ -711,11 +711,20 @@ impl Player {
         self.play_indices(&indices, index);
     }
 
-    pub(crate) fn save_window_and_config(&mut self, width: Option<f32>, height: Option<f32>) {
+    pub(crate) fn save_window_and_config_for_style(
+        &mut self,
+        neo: bool,
+        width: Option<f32>,
+        height: Option<f32>,
+    ) {
         if let (Some(w), Some(h)) = (width, height) {
-            self.remember_window(w, h);
+            self.remember_window_for_style(neo, w, h);
         }
         self.save();
+    }
+
+    pub(crate) fn save_window_and_config(&mut self, width: Option<f32>, height: Option<f32>) {
+        self.save_window_and_config_for_style(false, width, height);
     }
 
     pub(crate) fn is_playing(&self) -> bool {
@@ -853,6 +862,51 @@ impl Player {
             }
         });
         crate::i18n::set_active_lang(self.config.language.as_deref());
+    }
+
+    pub(crate) fn set_accent_color(&mut self, accent: Option<String>) {
+        self.config.accent_color = accent.and_then(|raw| config::normalize_accent_color(&raw));
+    }
+
+    pub(crate) fn set_discord_rpc(&mut self, enabled: bool, client_id: &str) {
+        let digits: String = client_id.chars().filter(|ch| ch.is_ascii_digit()).collect();
+        self.config.discord_client_id = if (17..=20).contains(&digits.len()) {
+            digits
+        } else {
+            String::new()
+        };
+        self.config.discord_rpc = enabled;
+    }
+
+    pub(crate) fn discord_view(&self) -> crate::discord::View {
+        let playing = self.playing;
+        let audible = self.is_playing();
+        let (position_secs, _) = self.timeline();
+        let (title, artist, album, has_track) = match self.current_track() {
+            Some(item) => {
+                let title = if item.title.trim().is_empty() {
+                    item.path
+                        .file_stem()
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("KaltVox")
+                        .to_string()
+                } else {
+                    item.title.clone()
+                };
+                (title, item.artist.clone(), item.album.clone(), true)
+            }
+            None => (String::new(), String::new(), String::new(), false),
+        };
+        crate::discord::View {
+            enabled: self.config.discord_rpc,
+            client_id: self.config.discord_client_id.clone(),
+            active: playing && has_track,
+            paused: playing && !audible,
+            title,
+            artist,
+            album,
+            position_secs,
+        }
     }
 
     pub(crate) fn delete_database(&mut self) {
@@ -1472,11 +1526,20 @@ impl Player {
         self.engine.seek(dur.mul_f32(frac.clamp(0.0, 1.0)));
     }
 
-    pub fn remember_window(&mut self, width: f32, height: f32) {
+    pub(crate) fn remember_window_for_style(&mut self, neo: bool, width: f32, height: f32) {
         if width >= 640.0 && height >= 480.0 {
-            self.config.window_width = width;
-            self.config.window_height = height;
+            if neo {
+                self.config.neo_window_width = Some(width);
+                self.config.neo_window_height = Some(height);
+            } else {
+                self.config.window_width = width;
+                self.config.window_height = height;
+            }
         }
+    }
+
+    pub fn remember_window(&mut self, width: f32, height: f32) {
+        self.remember_window_for_style(false, width, height);
     }
 
     pub fn save(&self) {
