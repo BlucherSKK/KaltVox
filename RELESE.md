@@ -1,11 +1,10 @@
-# v0.1.4
+# v0.1.5
 
-Discord Rich Presence uses a built-in application and shows the current track cover instead of the application icon.
+Discord activity covers load again. The image host from 0.1.4 answered `HEAD` with an empty file, so Discord drew a question mark.
 
 ## What's New
 
-- **Discord Rich Presence**: The Settings checkbox is enough. KaltVox no longer asks for an Application ID; `1587790769245257742` is built in. An empty or saved `discordClientId` in `config.xml` is ignored and dropped on the next save. While a track is playing the status is Listening, with the title, artist, and album. Pause keeps the activity and stops the elapsed clock. Stop, turning the checkbox off, or quitting clears it.
-- **Track cover in the activity**: The large image is the current track cover, cropped square and scaled to 512×512. Discord can only load a public image, so KaltVox uploads that JPEG to catbox.moe once per cover and puts the returned URL in the activity. A track with no cover keeps the application icon. Vesktop or the Discord desktop client must be running, and the machine needs a network connection for the upload.
+- **Track cover in the activity**: The large image is still the current track cover, cropped square and scaled to 512×512. Discord fetches that file itself. KaltVox now uploads the JPEG to envs.sh, which returns a real `Content-Length` and `image/jpeg`. catbox.moe stays as a fallback: its `HEAD` response reports `Content-Length: 0`, and Discord then stores an empty asset and shows a question mark. A track with no cover keeps the application icon. Vesktop or the Discord desktop client must be running, and the machine needs a network connection for the upload.
 
 ## Supported Platforms
 

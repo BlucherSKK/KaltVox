@@ -20,8 +20,9 @@
 //!
 //! The application id is fixed. Discord rejects an unknown id and shows nothing.
 //! Track art is not a local file Discord can read: the cover is published as an
-//! external image URL, then referenced from the activity. Without that URL Discord
-//! draws the application icon.
+//! external image URL, then referenced from the activity. Discord's client fetches
+//! that URL itself. A host that answers `HEAD` with `Content-Length: 0` (catbox)
+//! is stored as an empty asset and the activity draws a question mark.
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -222,18 +223,14 @@ fn apply(session: Option<Session>, update: &Update, covers: &mut CoverBook) -> O
         Some(session) => session,
         None => Session::connect()?,
     };
-    let cached = covers.cached(&update.cover_key);
-    if session.set_activity(update, cached.as_deref()).is_err() {
-        return None;
-    }
-    if cached.is_none() {
-        if let Some(jpeg) = update.cover_jpeg.as_deref() {
-            if let Some(url) = covers.publish(&update.cover_key, jpeg) {
-                if session.set_activity(update, Some(&url)).is_err() {
-                    return None;
-                }
-            }
+    let image = match covers.cached(&update.cover_key) {
+        Some(url) => Some(url),
+        None => {
+            update.cover_jpeg.as_deref().and_then(|jpeg| covers.publish(&update.cover_key, jpeg))
         }
+    };
+    if session.set_activity(update, image.as_deref()).is_err() {
+        return None;
     }
     Some(session)
 }
@@ -287,23 +284,35 @@ impl Session {
             "nonce": nonce,
         });
         self.write_op(OP_FRAME, &frame.to_string())?;
-        if let Ok((op, body)) = self.read_frame() {
+        let body = self.read_reply()?;
+        if reply_is_error(&body) {
+            if listening && self.listening_ok {
+                self.listening_ok = false;
+                return self.send_activity(update, image_url, false);
+            }
+            if image_url.is_some() {
+                return self.send_activity(update, None, listening);
+            }
+        }
+        Ok(())
+    }
+
+    /// Read until the command reply. A ping can arrive while Discord is still
+    /// fetching the cover; treating that ping as the reply leaves the real
+    /// response in the socket and the next read falls out of step.
+    fn read_reply(&mut self) -> Result<String, ()> {
+        for _ in 0..8 {
+            let (op, body) = self.read_frame()?;
             if op == OP_CLOSE {
                 return Err(());
             }
             if op == OP_PING {
                 let _ = self.write_op(OP_PONG, &body);
-            } else if body.contains("Invalid") {
-                if listening && self.listening_ok {
-                    self.listening_ok = false;
-                    return self.send_activity(update, image_url, false);
-                }
-                if image_url.is_some() {
-                    return self.send_activity(update, None, listening);
-                }
+                continue;
             }
+            return Ok(body);
         }
-        Ok(())
+        Err(())
     }
 
     fn clear(&mut self) {
@@ -360,8 +369,9 @@ fn connect_any() -> Option<Stream> {
     for path in ipc_paths() {
         #[cfg(unix)]
         if let Ok(stream) = std::os::unix::net::UnixStream::connect(&path) {
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(800)));
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(800)));
+            // SET_ACTIVITY waits while the client proxies the cover URL.
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(12)));
+            let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
             return Some(Stream::Unix(stream));
         }
         #[cfg(windows)]
@@ -503,9 +513,62 @@ fn discord_jpeg(src: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn upload_cover(agent: &ureq::Agent, jpeg: &[u8]) -> Option<String> {
-    // Discord fetches the activity image itself, so the bytes have to live at a
-    // public https URL. Catbox accepts an anonymous upload and returns that URL.
-    post_jpeg(agent, "https://catbox.moe/user/api.php", &[("reqtype", "fileupload")], jpeg)
+    // Discord's media proxy fetches the activity image. envs.sh answers HEAD with
+    // the real size and an image content type. Catbox answers HEAD with
+    // Content-Length: 0, so the proxy stores an empty asset and the client draws
+    // a question mark even though GET would have returned the JPEG.
+    if let Some(url) = post_jpeg(agent, "https://envs.sh", &[], jpeg, "file") {
+        if image_head_ok(agent, &url) {
+            return Some(url);
+        }
+    }
+    let url = post_jpeg(
+        agent,
+        "https://catbox.moe/user/api.php",
+        &[("reqtype", "fileupload")],
+        jpeg,
+        "fileToUpload",
+    )?;
+    if image_get_ok(agent, &url) {
+        Some(url)
+    } else {
+        None
+    }
+}
+
+fn image_head_ok(agent: &ureq::Agent, url: &str) -> bool {
+    let response = agent.request("HEAD", url).call().ok();
+    let Some(response) = response else {
+        return false;
+    };
+    response.status() == 200
+        && image_headers_ok(response.header("content-type"), response.header("content-length"))
+}
+
+fn image_get_ok(agent: &ureq::Agent, url: &str) -> bool {
+    let response = agent.get(url).call().ok();
+    let Some(response) = response else {
+        return false;
+    };
+    if response.status() != 200 || !is_image_type(response.header("content-type")) {
+        return false;
+    }
+    // A JPEG is not UTF-8. Read one byte instead of decoding the body as text.
+    let mut byte = [0u8; 1];
+    response.into_reader().read(&mut byte).ok() == Some(1)
+}
+
+fn is_image_type(content_type: Option<&str>) -> bool {
+    content_type.unwrap_or("").starts_with("image/")
+}
+
+fn image_headers_ok(content_type: Option<&str>, content_length: Option<&str>) -> bool {
+    let length = content_length.and_then(|value| value.parse::<u64>().ok()).unwrap_or(0);
+    is_image_type(content_type) && length > 0
+}
+
+fn reply_is_error(body: &str) -> bool {
+    body.contains("\"evt\":\"ERROR\"") || body.contains("\"evt\": \"ERROR\"")
 }
 
 fn post_jpeg(
@@ -513,6 +576,7 @@ fn post_jpeg(
     endpoint: &str,
     fields: &[(&str, &str)],
     jpeg: &[u8],
+    file_field: &str,
 ) -> Option<String> {
     let boundary = multipart_boundary(jpeg);
     let mut body = Vec::with_capacity(jpeg.len() + 512);
@@ -525,7 +589,10 @@ fn post_jpeg(
     }
     body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
     body.extend_from_slice(
-        b"Content-Disposition: form-data; name=\"fileToUpload\"; filename=\"cover.jpg\"\r\n",
+        format!(
+            "Content-Disposition: form-data; name=\"{file_field}\"; filename=\"cover.jpg\"\r\n"
+        )
+        .as_bytes(),
     );
     body.extend_from_slice(b"Content-Type: image/jpeg\r\n\r\n");
     body.extend_from_slice(jpeg);
@@ -537,8 +604,12 @@ fn post_jpeg(
         .send_bytes(&body)
         .ok()?;
     let text = response.into_string().ok()?;
+    hosted_url(&text)
+}
+
+fn hosted_url(text: &str) -> Option<String> {
     let url = text.trim();
-    if url.starts_with("https://") && !url.contains(char::is_whitespace) {
+    if url.starts_with("https://") && !url.contains(char::is_whitespace) && url.len() <= 256 {
         Some(url.to_string())
     } else {
         None
@@ -619,6 +690,29 @@ mod tests {
         let jpeg = discord_jpeg(&raw).unwrap();
         let decoded = image::load_from_memory(&jpeg).unwrap();
         assert_eq!((decoded.width(), decoded.height()), (512, 512));
+    }
+
+    #[test]
+    fn hosted_url_accepts_one_https_line_and_rejects_a_page() {
+        assert_eq!(
+            hosted_url("https://envs.sh/hmQTBrro.jpg\n"),
+            Some("https://envs.sh/hmQTBrro.jpg".to_string())
+        );
+        assert!(hosted_url("<html>no</html>").is_none());
+        assert!(hosted_url(&format!("https://example.com/{}", "a".repeat(300))).is_none());
+    }
+
+    #[test]
+    fn image_headers_require_a_real_length() {
+        assert!(image_headers_ok(Some("image/jpeg"), Some("4725")));
+        assert!(!image_headers_ok(Some("image/jpeg"), Some("0")));
+        assert!(!image_headers_ok(Some("text/html"), Some("4725")));
+    }
+
+    #[test]
+    fn error_reply_is_the_event_not_a_title() {
+        assert!(reply_is_error(r#"{"evt":"ERROR","data":{"message":"no"}}"#));
+        assert!(!reply_is_error(r#"{"evt":null,"data":{"details":"Invalid Love"}}"#));
     }
 
     #[test]
