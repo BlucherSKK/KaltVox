@@ -12,6 +12,46 @@ export const SHELL_CSS = `
   overflow: hidden;
 }
 
+/* Cache splash: Neo canvas and donut only, then fades out over the shell. */
+.neo-boot-splash {
+  position: absolute;
+  inset: 0;
+  z-index: 8000;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--neo-canvas);
+  border-radius: inherit;
+  overflow: hidden;
+  opacity: 1;
+  transition: opacity 480ms var(--neo-ease-out);
+}
+.neo-boot-splash.is-leaving {
+  opacity: 0;
+  pointer-events: none;
+}
+.neo-boot-splash-ambient {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: 0;
+  height: 62%;
+  pointer-events: none;
+  background: linear-gradient(
+    180deg,
+    rgba(var(--neo-ambient-rgb), 0.56) 0%,
+    rgba(var(--neo-ambient-rgb), 0.14) 52%,
+    rgba(18, 18, 18, 0) 100%
+  );
+}
+.neo-boot-splash .neo-scan-donut-wrap {
+  position: relative;
+  z-index: 1;
+  flex: none;
+  width: min(680px, 88%);
+  height: min(440px, 72%);
+}
+
 /* Top bar */
 .neo-topbar {
   height: 56px;

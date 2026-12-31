@@ -87,6 +87,7 @@ html, body, #app {
   -webkit-user-select: none;
 }
 #app {
+  position: relative;
   border-radius: var(--kv-window-radius, 0px);
   clip-path: inset(0 round var(--kv-window-radius, 0px));
 }

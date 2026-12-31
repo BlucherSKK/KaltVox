@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { NEO_ACCENT_PRESETS, resolveNeoAccent } from "../src/accent";
-import { NeoStore } from "../src/state";
+import { makeLoadingBootstrap, NeoStore } from "../src/state";
 import type { BootstrapDto } from "../src/types";
 
 function makeBootstrap(accentColor: string | null = null): BootstrapDto {
@@ -154,5 +154,29 @@ describe("NeoStore", () => {
     });
     assert.equal(store.pendingPlaylistName, null);
     assert.deepEqual(store.route, { kind: "playlist", index: 1 });
+  });
+
+  it("keeps the boot splash until the library cache is applied", () => {
+    const config = makeBootstrap().config;
+    const loading = new NeoStore(makeLoadingBootstrap(config));
+    assert.equal(loading.cacheHydrated(), false);
+
+    loading.setLibrary({ ...loading.library, generation: 1 });
+    assert.equal(loading.playback.libraryReady, false);
+    assert.equal(loading.cacheHydrated(), true);
+
+    const ready = new NeoStore(makeLoadingBootstrap(config));
+    ready.applyBootstrap(makeBootstrap());
+    assert.equal(ready.cacheHydrated(), true);
+
+    const noDir = new NeoStore(
+      makeLoadingBootstrap({ ...config, musicDir: null })
+    );
+    assert.equal(noDir.cacheHydrated(), true);
+
+    const donut = new NeoStore(
+      makeLoadingBootstrap({ ...config, donutTestMode: "cache" })
+    );
+    assert.equal(donut.cacheHydrated(), true);
   });
 });

@@ -1,10 +1,10 @@
-# v0.1.5
+# v0.1.6
 
-Discord activity covers load again. The image host from 0.1.4 answered `HEAD` with an empty file, so Discord drew a question mark.
+Neo opens while the library cache is still loading. The window shows the Neo background and the spinning donut, then that layer fades out and the interface appears.
 
 ## What's New
 
-- **Track cover in the activity**: The large image is still the current track cover, cropped square and scaled to 512×512. Discord fetches that file itself. KaltVox now uploads the JPEG to envs.sh, which returns a real `Content-Length` and `image/jpeg`. catbox.moe stays as a fallback: its `HEAD` response reports `Content-Length: 0`, and Discord then stores an empty asset and shows a question mark. A track with no cover keeps the application icon. Vesktop or the Discord desktop client must be running, and the machine needs a network connection for the upload.
+- **Neo startup**: The window used to stay hidden until the cache read finished, so the library appeared already filled in. Neo now opens at once with the black canvas, the accent glow, and the donut. There is no top bar, sidebar, or track list yet. When the cache is applied, that layer fades to transparent in about half a second and the interface shows through. A folder scan that is still running after the cache keeps the existing scan screen inside the interface.
 
 ## Supported Platforms
 

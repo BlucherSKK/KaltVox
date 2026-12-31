@@ -262,6 +262,18 @@ export class NeoStore {
     return this.config.donutTestMode === "scan" || this.config.donutTestMode === "cache";
   }
 
+  /**
+   * The boot splash stays up until the on-disk cache has been applied.
+   * A directory scan that follows can use the in-shell scan view.
+   * Donut test builds skip the cache read and reveal the shell immediately.
+   */
+  cacheHydrated(): boolean {
+    if (this.isDonutTestMode()) return true;
+    if (!this.config.musicDir) return true;
+    if (this.playback.libraryReady) return true;
+    return this.library.generation > 0;
+  }
+
   navigate(next: NeoRoute): void {
     if (sameRoute(this.route, next)) return;
     this.route = next;

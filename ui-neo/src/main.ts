@@ -11,6 +11,7 @@ import {
   listenLibrary,
   listenPlayback,
 } from "./api";
+import { BootSplash } from "./components/bootSplash";
 import { ContextMenuComponent } from "./components/contextMenu";
 import { MainStageComponent } from "./components/mainStage";
 import { MetadataModalComponent } from "./components/metadataModal";
@@ -31,20 +32,35 @@ declare global {
 // publishes --kv-window-radius, --kv-window-border-width, --kv-window-border-color.
 globalThis.__KV_WINDOW__ = "@kv.window radius:12px; border:1px solid #4a4a4a";
 
+function paintFrame(): Promise<void> {
+  return new Promise((resolve) => {
+    requestAnimationFrame(() => resolve());
+  });
+}
+
 async function boot(): Promise<void> {
   injectStyles();
   const root = document.getElementById("app");
   if (!root) return;
 
   const initCfg = initialConfig();
+  const splash = new BootSplash(applyNeoAccentVars(initCfg ?? { accentColor: null }).ambientRgb);
+  root.appendChild(splash.element);
+  splash.start();
+
+  // Open before cache IPC and shell construction. The window used to stay
+  // hidden until both finished, so the library appeared already filled in.
+  const sizeReady = api.applyStyleWindowSize("neo", 1280, 720).catch(() => {});
+  void currentWindow().show().catch(() => {});
+  await paintFrame();
+
   const store = initCfg
     ? new NeoStore(makeLoadingBootstrap(initCfg))
     : new NeoStore(await api.getBootstrap());
 
   document.documentElement.lang = store.config.resolvedLanguage;
-  applyNeoAccentVars(store.config);
+  splash.setAmbient(applyNeoAccentVars(store.config).ambientRgb);
 
-  root.innerHTML = "";
   mountResizeHandles(root);
 
   const shell = document.createElement("div");
@@ -81,9 +97,19 @@ async function boot(): Promise<void> {
     mainStage.applyAmbient();
   });
 
+  let splashGone = false;
+  const revealShell = (): void => {
+    if (splashGone || !store.cacheHydrated()) return;
+    splashGone = true;
+    requestAnimationFrame(() => {
+      requestAnimationFrame(() => splash.leave());
+    });
+  };
+
   store.on("config", () => {
     document.documentElement.lang = store.config.resolvedLanguage;
     const preset = applyNeoAccentVars(store.config);
+    splash.setAmbient(preset.ambientRgb);
     if (store.playback.playingIndex === null && store.route.kind === "library") {
       store.setAmbientRgb(preset.ambientRgb);
     }
@@ -102,6 +128,7 @@ async function boot(): Promise<void> {
     nowPlaying.render();
     playerBar.render();
     playlistModals.refreshChecklist();
+    revealShell();
   });
 
   store.on("playback", () => {
@@ -110,6 +137,7 @@ async function boot(): Promise<void> {
     nowPlaying.render();
     playerBar.render();
     mainStage.refreshPlaybackStates();
+    revealShell();
   });
 
   store.on("route", () => {
@@ -232,12 +260,8 @@ async function boot(): Promise<void> {
     }
   });
 
-  await api.applyStyleWindowSize("neo", 1280, 720).catch(() => {});
-  requestAnimationFrame(() => {
-    void currentWindow().show().catch(() => {});
-  });
-
   await Promise.all([
+    sizeReady,
     listenPlayback((dto) => store.setPlayback(dto)),
     listenLibrary((dto) => store.setLibrary(dto)),
     listenConfig((dto) => store.setConfig(dto)),
@@ -250,12 +274,14 @@ async function boot(): Promise<void> {
     const bootstrap = await api.getBootstrap();
     store.applyBootstrap(bootstrap);
   }
+  revealShell();
 }
 
 void boot().catch((err) => {
   void currentWindow().show().catch(() => {});
   const root = document.getElementById("app");
   if (!root) return;
+  root.querySelector(".neo-boot-splash")?.remove();
   root.innerHTML =
     `<div class="kv-boot-error"><h1>KaltVox Neo failed to initialize</h1><pre></pre></div>`;
   const pre = root.querySelector("pre");
